@@ -8,12 +8,14 @@ import {
   getFfmpegStatus,
   probeVideoDuration,
   probeVideoMediaInfo,
+  validateFinalMp4,
 } from '../services/ffmpegService.ts';
 import {getGroqServiceInfo, testGroqConnection} from '../services/groqRecapService.ts';
 import {
   isProjectProcessing,
   runAudioExtractionOnly,
   runRecapPipelinePart2,
+  runRenderPipelinePart3Only,
   runVoiceoverAndSubtitlesRegen,
 } from '../services/pipelineService.ts';
 import {runPreparationChecks} from '../services/preparationService.ts';
@@ -171,7 +173,7 @@ export function createApiRouter(): express.Router {
   const router = express.Router();
 
   router.get('/health', (_req: Request, res: Response) => {
-    res.json({ok: true, app: 'NT Recap', phase: 'Part 2'});
+    res.json({ok: true, app: 'NT Recap', phase: 'Part 3'});
   });
 
   router.get('/system/prepare', async (_req: Request, res: Response) => {
@@ -508,15 +510,23 @@ export function createApiRouter(): express.Router {
   });
 
   function buildSafeDispositionFilename(title: string, ext: 'mp4' | 'srt'): string {
-    const asciiBase = title
+    const cleanProjectName =
+      title.replace(/[\r\n"/\\<>:*?|]/g, '_').trim().slice(0, 64) || 'Project';
+    const asciiBase = cleanProjectName
       .normalize('NFKD')
       .replace(/[^\x20-\x7E]/g, '')
       .replace(/[^a-zA-Z0-9._-]+/g, '_')
       .replace(/^_+|_+$/g, '')
-      .slice(0, 64);
-    const fallbackName = `${asciiBase || 'nt_recap'}.${ext}`;
-    const cleanUtf8 = title.replace(/[\r\n"/\\<>:*?|]/g, '_').trim().slice(0, 80) || 'nt_recap';
-    const encodedUtf8 = encodeURIComponent(`${cleanUtf8}.${ext}`);
+      .slice(0, 56);
+    const fallbackName =
+      ext === 'mp4'
+        ? `NT_Recap_${asciiBase || 'Project'}.mp4`
+        : `NT_Recap_${asciiBase || 'Project'}.srt`;
+    const encodedUtf8 = encodeURIComponent(
+      ext === 'mp4'
+        ? `NT_Recap_${cleanProjectName}.mp4`
+        : `NT_Recap_${cleanProjectName}.srt`,
+    );
     return `attachment; filename="${fallbackName}"; filename*=UTF-8''${encodedUtf8}`;
   }
 
@@ -721,11 +731,41 @@ export function createApiRouter(): express.Router {
       return;
     }
 
-    // Strict Part 2 scope: do not execute Part 3 FFmpeg final render in Part 2
-    res.status(400).json({
-      error:
-        'Part 3 (Final MP4 Render) ကို ဤအဆင့်တွင် မစတင်သေးပါ။ Part 2 ပြီးစီးမှုကိုသာ စစ်ဆေးပါ။',
+    if (isProjectProcessing(id)) {
+      res.status(409).json({
+        error:
+          'လုပ်ငန်းစဉ်တစ်ခု လုပ်ဆောင်နေဆဲဖြစ်ပါသည် — Duplicate Render Job ကို ကာကွယ်ထားပါသည်။',
+        project: existing,
+      });
+      return;
+    }
+
+    const voiceoverPath = resolveSafeProjectArtifactPath(
+      id,
+      existing.combinedVoiceoverPath,
+    );
+    if (!voiceoverPath || !fs.existsSync(voiceoverPath)) {
+      res.status(400).json({
+        error:
+          'Voiceover အသံဖိုင် အဆင်သင့်မဖြစ်သေးပါ။ ဦးစွာ Part 2 လုပ်ငန်းစဉ်ကို ပြီးစီးအောင် လုပ်ဆောင်ပါ။',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {settings?: Partial<StudioSettings>};
+    const nextSettings = body.settings
+      ? sanitizeSettings({...existing.settings, ...body.settings}, existing.settings.voiceId)
+      : existing.settings;
+
+    const updated = updateProject(id, {
+      settings: nextSettings,
+      status: 'rendering',
+      statusNote: '720×1280 (9:16) နောက်ဆုံး MP4 ဖန်တီးရန် ပြင်ဆင်နေသည်...',
+      errorMessage: null,
     });
+
+    void runRenderPipelinePart3Only(id);
+    res.json({project: updated});
   });
 
   router.get('/projects/:id/final-video', (req: Request, res: Response) => {
@@ -745,11 +785,11 @@ export function createApiRouter(): express.Router {
     }
     streamMp4File(req, res, safePath, {
       asAttachment: req.query.download === '1',
-      title: `${project.title}_nt_recap`,
+      title: project.title,
     });
   });
 
-  router.get('/projects/:id/download', (req: Request, res: Response) => {
+  router.get('/projects/:id/download', async (req: Request, res: Response) => {
     const project = getProjectById(String(req.params.id));
     if (!project) {
       res.status(404).json({error: 'ပရောဂျက်ကို ရှာမတွေ့ပါ။'});
@@ -764,9 +804,26 @@ export function createApiRouter(): express.Router {
       res.status(403).json({error: 'နောက်ဆုံးဗီဒီယို လမ်းကြောင်း မမှန်ကန်ပါ။'});
       return;
     }
+
+    // Validate MP4 integrity with FFprobe before delivering final download
+    if (!req.headers.range) {
+      try {
+        await validateFinalMp4(safePath, 0.5, {
+          require720x1280: true,
+        });
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'FFprobe စစ်ဆေးမှု မအောင်မြင်သောကြောင့် ဒေါင်းလုဒ်မလုပ်နိုင်ပါ။';
+        res.status(422).json({error: msg});
+        return;
+      }
+    }
+
     streamMp4File(req, res, safePath, {
       asAttachment: true,
-      title: `${project.title}_nt_recap`,
+      title: project.title,
     });
   });
 

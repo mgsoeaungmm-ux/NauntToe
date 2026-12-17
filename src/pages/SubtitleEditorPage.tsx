@@ -1,4 +1,4 @@
-import {useEffect, useRef, useState} from 'react';
+import {useEffect, useState} from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -10,17 +10,13 @@ import {
   Save,
   Trash2,
 } from 'lucide-react';
+import {StickyVideoPreview} from '../components/StickyVideoPreview';
 import {StudioStepBar} from '../components/StudioStepBar';
 import {
   fetchSubtitlesText,
   resolveApiUrl,
   updateProjectApi,
 } from '../lib/api';
-import {
-  computeRenderedVideoRect,
-  computeSubtitleMetrics,
-  wrapMyanmarSubtitleLinesShared,
-} from '../../shared/subtitleLayout';
 import type {
   RecapProject,
   ScreenId,
@@ -78,28 +74,12 @@ export function SubtitleEditorPage({
   onProjectUpdated,
   onNavigate,
 }: SubtitleEditorPageProps) {
-  const previewBoxRef = useRef<HTMLDivElement | null>(null);
-  const [boxSize, setBoxSize] = useState({width: 280, height: 420});
-  const [playbackTime, setPlaybackTime] = useState(0);
   const [srtText, setSrtText] = useState<string | null>(null);
   const [draftCues, setDraftCues] = useState<SubtitleCueItem[]>([]);
   const [savingCues, setSavingCues] = useState(false);
   const [cueFeedback, setCueFeedback] = useState<{ok: boolean; text: string} | null>(
     null,
   );
-
-  useEffect(() => {
-    const el = previewBoxRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver((entries) => {
-      const rect = entries[0]?.contentRect;
-      if (rect && rect.width > 0 && rect.height > 0) {
-        setBoxSize({width: rect.width, height: rect.height});
-      }
-    });
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [project?.id]);
 
   useEffect(() => {
     if (!project) {
@@ -240,48 +220,6 @@ export function SubtitleEditorPage({
     );
   }
 
-  const vw = project.width && project.width > 0 ? project.width : 720;
-  const vh = project.height && project.height > 0 ? project.height : 1280;
-
-  const outlineKey = settings.subtitleOutline ?? 'medium';
-  const positionKey = settings.subtitlePosition ?? 'bottom';
-
-  const renderedRect = computeRenderedVideoRect(
-    boxSize.width,
-    boxSize.height,
-    vw,
-    vh,
-  );
-  const subtitleMetrics = computeSubtitleMetrics(
-    renderedRect.width,
-    renderedRect.height,
-    settings.subtitleFontSize,
-    outlineKey,
-    positionKey,
-  );
-
-  const activeCue = draftCues.find(
-    (c) => playbackTime >= c.startSeconds && playbackTime <= c.endSeconds,
-  );
-  const rawSubtitle =
-    activeCue?.text?.trim() ||
-    draftCues[0]?.text?.trim() ||
-    'မြန်မာ Unicode စာတန်းထိုး နမူနာ ပြသမှု';
-
-  // Pure Myanmar Unicode + Noto Sans Myanmar — never convert to Zawgyi
-  const wrappedUnicode = wrapMyanmarSubtitleLinesShared(
-    rawSubtitle,
-    subtitleMetrics.maxGraphemesPerLine,
-    4,
-  );
-
-  const positionStyle: Record<string, string> =
-    positionKey === 'top'
-      ? {top: `${subtitleMetrics.marginTopNorm * 100}%`}
-      : positionKey === 'middle'
-        ? {top: '50%', transform: 'translateY(-50%)'}
-        : {bottom: `${subtitleMetrics.marginBottomNorm * 100}%`};
-
   return (
     <div className="space-y-6">
       <StudioStepBar activeScreen="subtitles" onNavigate={onNavigate} />
@@ -307,59 +245,16 @@ export function SubtitleEditorPage({
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left: Live Frame Preview */}
-        <section className="lg:col-span-5 rounded-2xl bg-white border border-slate-200 p-4 flex justify-center">
-          <div
-            ref={previewBoxRef}
-            style={{aspectRatio: `${vw} / ${vh}`}}
-            className="relative w-full max-w-[340px] max-h-[62dvh] rounded-xl overflow-hidden bg-slate-100"
-          >
-            <video
-              src={resolveApiUrl(project.videoUrl)}
-              controls
-              playsInline
-              preload="metadata"
-              onTimeUpdate={(e) => setPlaybackTime(e.currentTarget.currentTime)}
-              className="w-full h-full object-contain block"
-            />
-
-            {settings.subtitlesEnabled && (
-              <div
-                style={{
-                  left: `${renderedRect.left}px`,
-                  top: `${renderedRect.top}px`,
-                  width: `${renderedRect.width}px`,
-                  height: `${renderedRect.height}px`,
-                }}
-                className="pointer-events-none absolute overflow-hidden"
-              >
-                <div
-                  style={{
-                    left: `${subtitleMetrics.marginXNorm * 100}%`,
-                    right: `${subtitleMetrics.marginXNorm * 100}%`,
-                    maxHeight: '80%',
-                    ...positionStyle,
-                  }}
-                  className="absolute flex justify-center overflow-hidden"
-                >
-                  <span
-                    style={{
-                      color: settings.subtitleColor,
-                      fontFamily: "'Noto Sans Myanmar', sans-serif",
-                      fontSize: `${subtitleMetrics.fontSizePx}px`,
-                      lineHeight: subtitleMetrics.lineHeight,
-                      paintOrder: 'stroke fill',
-                      WebkitTextStroke: `${(subtitleMetrics.outlinePx * 1.9).toFixed(2)}px #000000`,
-                      textShadow: `0 ${subtitleMetrics.shadowPx.toFixed(1)}px ${(subtitleMetrics.shadowPx * 2).toFixed(1)}px rgba(0, 0, 0, 0.75)`,
-                    }}
-                    className="max-w-full text-center whitespace-pre-line break-words select-none bg-transparent"
-                  >
-                    {wrappedUnicode}
-                  </span>
-                </div>
-              </div>
-            )}
-          </div>
+        {/* Sticky 9:16 Live Preview — stays visible at top while scrolling settings */}
+        <section className="sticky top-[54px] md:top-[76px] z-20 lg:col-span-5">
+          <StickyVideoPreview
+            project={project}
+            settings={settings}
+            cuesOverride={draftCues}
+            preferFinalMp4={false}
+            sticky={false}
+            fallbackSampleText="မြန်မာ Unicode စာတန်းထိုး နမူနာ ပြသမှု"
+          />
         </section>
 
         {/* Right: Appearance Controls + Cue Editor + SRT */}
@@ -451,7 +346,7 @@ export function SubtitleEditorPage({
                 <p className="text-xs font-medium text-slate-600">အမည်းရောင် Outline</p>
                 <div className="grid grid-cols-3 gap-2">
                   {SUBTITLE_OUTLINES.map((opt) => {
-                    const active = outlineKey === opt.value;
+                    const active = (settings.subtitleOutline ?? 'medium') === opt.value;
                     return (
                       <button
                         key={opt.value}
@@ -476,7 +371,7 @@ export function SubtitleEditorPage({
                 <p className="text-xs font-medium text-slate-600">စာတန်းထိုး နေရာ</p>
                 <div className="grid grid-cols-3 gap-2">
                   {SUBTITLE_POSITIONS.map((opt) => {
-                    const active = positionKey === opt.value;
+                    const active = (settings.subtitlePosition ?? 'bottom') === opt.value;
                     return (
                       <button
                         key={opt.value}

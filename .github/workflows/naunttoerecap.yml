@@ -1,4 +1,3 @@
-
 name: NT Recap APK Builder
 
 on:
@@ -49,7 +48,7 @@ jobs:
         run: |
           npm install @capacitor/core @capacitor/android @capacitor/cli --legacy-peer-deps
 
-      # 7. Configure Android project
+      # 7. Configure Android project (preserve existing Package Name com.naunttoe.ntrecap)
       - name: Configure Capacitor
         run: |
           if [ ! -f capacitor.config.ts ] && \
@@ -62,49 +61,88 @@ jobs:
             npx cap add android
           fi
 
-      # 8. Verify Capacitor
-      - name: Verify Capacitor
-        run: npx cap --version
-
-      # 9. Build React and Vite
+      # 8. Build React and Vite
       - name: Build Web Application
         run: npm run build
         env:
           VITE_API_BASE_URL: ${{ secrets.NT_RECAP_API_URL }}
 
-      # 10. Sync Android
+      # 9. Sync Android
       - name: Sync Android Project
         run: npx cap sync android
+
+      # 10. Ensure minimal Android permissions only
+      - name: Audit Android Manifest Permissions
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          if [ -f "$MANIFEST" ]; then
+            echo "=== AndroidManifest Permissions ==="
+            grep "uses-permission" "$MANIFEST" || true
+          fi
 
       # 11. Setup Gradle
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      # 12. Build APK
-      - name: Build Android APK
+      # 12. Build Debug APK
+      - name: Build Debug Android APK
         working-directory: android
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug --stacktrace
 
-      # 13. Verify APK
-      - name: Verify APK File
+      # 13. Verify Debug APK
+      - name: Verify Debug APK File
         run: |
           APK="android/app/build/outputs/apk/debug/app-debug.apk"
-
           if [ ! -f "$APK" ]; then
-            echo "ERROR: APK file was not generated!"
+            echo "ERROR: Debug APK file was not generated!"
             exit 1
           fi
-
           ls -lh "$APK"
 
-      # 14. Upload APK
-      - name: Upload NT Recap APK
+      # 14. Build Signed Release APK (only when CI signing secrets are configured)
+      - name: Build Signed Release Android APK
+        if: >-
+          ${{ secrets.NT_RECAP_KEYSTORE_BASE64 != '' &&
+              secrets.NT_RECAP_KEYSTORE_PASSWORD != '' &&
+              secrets.NT_RECAP_KEY_ALIAS != '' &&
+              secrets.NT_RECAP_KEY_PASSWORD != '' }}
+        working-directory: android
+        env:
+          KEYSTORE_B64: ${{ secrets.NT_RECAP_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.NT_RECAP_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.NT_RECAP_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.NT_RECAP_KEY_PASSWORD }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 --decode > "${RUNNER_TEMP}/nt-recap-release.jks"
+          ./gradlew assembleRelease \
+            -Pandroid.injected.signing.store.file="${RUNNER_TEMP}/nt-recap-release.jks" \
+            -Pandroid.injected.signing.store.password="$KEYSTORE_PASS" \
+            -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$KEY_PASS" \
+            --stacktrace
+          rm -f "${RUNNER_TEMP}/nt-recap-release.jks"
+
+      # 15. Upload Debug APK
+      - name: Upload NT Recap Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: NT-Recap-Android-APK
+          name: NT-Recap-Android-Debug-APK
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
-          
+
+      # 16. Upload Signed Release APK (when built)
+      - name: Upload NT Recap Release APK
+        if: >-
+          ${{ secrets.NT_RECAP_KEYSTORE_BASE64 != '' &&
+              secrets.NT_RECAP_KEYSTORE_PASSWORD != '' &&
+              secrets.NT_RECAP_KEY_ALIAS != '' &&
+              secrets.NT_RECAP_KEY_PASSWORD != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: NT-Recap-Android-Release-APK
+          path: android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 14

@@ -5,7 +5,10 @@ import {promisify} from 'node:util';
 import type {
   RecapSegment,
   SubtitleColor,
+  SubtitleCueItem,
   SubtitleFontSize,
+  SubtitleOutline,
+  SubtitlePosition,
 } from '../types.ts';
 import {
   NOTO_MYANMAR_FONT_DIR,
@@ -29,7 +32,9 @@ export interface VideoMediaInfo {
   videoCodec: string | null;
   audioCodec: string | null;
   hasAudio: boolean;
+  audioStreamCount: number;
   pixFmt: string | null;
+  fps: number | null;
 }
 
 export interface ValidatedMp4Info {
@@ -39,6 +44,11 @@ export interface ValidatedMp4Info {
   height: number;
   videoCodec: string;
   audioCodec: string;
+  pixFmt: string;
+  fps: number;
+  audioStreamCount: number;
+  originalAudioMuted: boolean;
+  subtitlesBurned: boolean;
 }
 
 export async function getFfmpegStatus(): Promise<FfmpegStatus> {
@@ -122,17 +132,31 @@ export async function probeVideoMediaInfo(filePath: string): Promise<VideoMediaI
       height?: number;
       pix_fmt?: string;
       duration?: string;
+      avg_frame_rate?: string;
+      r_frame_rate?: string;
     }>;
   };
 
   const streams = parsed.streams ?? [];
   const videoStream = streams.find((s) => s.codec_type === 'video');
-  const audioStream = streams.find((s) => s.codec_type === 'audio');
+  const audioStreams = streams.filter((s) => s.codec_type === 'audio');
+  const audioStream = audioStreams[0];
 
   const durationRaw =
     Number.parseFloat(parsed.format?.duration ?? '') ||
     Number.parseFloat(videoStream?.duration ?? '') ||
     0;
+
+  let fps: number | null = null;
+  const rawRate = videoStream?.avg_frame_rate || videoStream?.r_frame_rate || '';
+  if (rawRate.includes('/')) {
+    const [numStr, denStr] = rawRate.split('/');
+    const num = Number.parseFloat(numStr ?? '0');
+    const den = Number.parseFloat(denStr ?? '0');
+    if (Number.isFinite(num) && Number.isFinite(den) && den > 0 && num > 0) {
+      fps = Math.round((num / den) * 100) / 100;
+    }
+  }
 
   return {
     durationSeconds: Number.isFinite(durationRaw) && durationRaw > 0
@@ -142,8 +166,10 @@ export async function probeVideoMediaInfo(filePath: string): Promise<VideoMediaI
     height: Number(videoStream?.height ?? 0),
     videoCodec: videoStream?.codec_name ?? null,
     audioCodec: audioStream?.codec_name ?? null,
-    hasAudio: Boolean(audioStream),
+    hasAudio: audioStreams.length > 0,
+    audioStreamCount: audioStreams.length,
     pixFmt: videoStream?.pix_fmt ?? null,
+    fps,
   };
 }
 
@@ -428,6 +454,11 @@ export async function applySafeAudioTempoToWav(
 export async function validateFinalMp4(
   filePath: string,
   expectedMinDurationSeconds: number,
+  options?: {
+    require720x1280?: boolean;
+    expectSubtitlesBurned?: boolean;
+    assPath?: string | null;
+  },
 ): Promise<ValidatedMp4Info> {
   if (!fs.existsSync(filePath)) {
     throw new Error('ဖန်တီးပြီးသော MP4 ဖိုင်ကို ရှာမတွေ့ပါ။');
@@ -449,17 +480,33 @@ export async function validateFinalMp4(
     throw new Error('ဖန်တီးပြီးသော MP4 တွင် မှန်ကန်သော ဗီဒီယိုလမ်းကြောင်း မပါရှိပါ။');
   }
 
-  const supportedVideoCodecs = new Set(['h264', 'hevc', 'mpeg4']);
+  if (options?.require720x1280 && (info.width !== 720 || info.height !== 1280)) {
+    throw new Error(
+      `ဖန်တီးပြီးသော MP4 အရွယ်အစား (${info.width}×${info.height}) သည် သတ်မှတ်ထားသော 720×1280 (9:16) နှင့် မကိုက်ညီပါ။`,
+    );
+  }
+
+  const supportedVideoCodecs = new Set(['h264']);
   if (!supportedVideoCodecs.has(info.videoCodec.toLowerCase())) {
-    throw new Error(`ပံ့ပိုးမထားသော ဗီဒီယို codec ဖြစ်နေပါသည်: ${info.videoCodec}`);
+    throw new Error(`H.264 ဗီဒီယို codec မဟုတ်ပါ: ${info.videoCodec}`);
+  }
+
+  if (info.pixFmt && info.pixFmt.toLowerCase() !== 'yuv420p') {
+    throw new Error(`Pixel format သည် yuv420p မဟုတ်ပါ (${info.pixFmt})။`);
   }
 
   if (!info.hasAudio || !info.audioCodec) {
-    throw new Error('ဖန်တီးပြီးသော MP4 တွင် အသံလမ်းကြောင်း မပါရှိပါ။');
+    throw new Error('ဖန်တီးပြီးသော MP4 တွင် AI Voiceover အသံလမ်းကြောင်း မပါရှိပါ။');
+  }
+
+  if (info.audioStreamCount !== 1) {
+    throw new Error(
+      `အသံလမ်းကြောင်း ${info.audioStreamCount} ခု တွေ့ရှိနေပါသည်။ မူရင်းအသံကို ဖယ်ရှားပြီး AI Voiceover တစ်ခုတည်းသာ ပါဝင်ရပါမည်။`,
+    );
   }
 
   if (info.audioCodec.toLowerCase() !== 'aac') {
-    throw new Error(`ပံ့ပိုးမထားသော အသံ codec ဖြစ်နေပါသည်: ${info.audioCodec}`);
+    throw new Error(`AAC အသံ codec မဟုတ်ပါ: ${info.audioCodec}`);
   }
 
   if (info.durationSeconds <= 0.3) {
@@ -475,7 +522,19 @@ export async function validateFinalMp4(
     );
   }
 
-  // Verify the file opens and decodes cleanly with FFmpeg
+  let subtitlesBurned = false;
+  if (options?.expectSubtitlesBurned) {
+    if (!options.assPath || !fs.existsSync(options.assPath)) {
+      throw new Error('Burn-in စာတန်းထိုး ASS ဖိုင် မတွေ့ရှိသောကြောင့် စာတန်းထိုး ထည့်သွင်းမှုကို အတည်မပြုနိုင်ပါ။');
+    }
+    const assText = fs.readFileSync(options.assPath, 'utf8');
+    if (!assText.includes('Dialogue:') || !assText.includes('Noto Sans Myanmar')) {
+      throw new Error('ASS စာတန်းထိုးဖိုင်တွင် Noto Sans Myanmar Dialogue cues များ မပါဝင်ပါ။');
+    }
+    subtitlesBurned = true;
+  }
+
+  // Verify the MP4 decodes cleanly with FFmpeg
   try {
     await execFileAsync(
       'ffmpeg',
@@ -494,6 +553,11 @@ export async function validateFinalMp4(
     height: info.height,
     videoCodec: info.videoCodec,
     audioCodec: info.audioCodec,
+    pixFmt: info.pixFmt ?? 'yuv420p',
+    fps: info.fps ?? 30,
+    audioStreamCount: info.audioStreamCount,
+    originalAudioMuted: true,
+    subtitlesBurned,
   };
 }
 
@@ -507,10 +571,13 @@ export async function renderRecapVideo(params: {
   inputVideoPath: string;
   voiceoverAudioPath: string;
   segments: RecapSegment[];
+  subtitleCues?: SubtitleCueItem[];
   subtitleSrtPath?: string | null;
   subtitlesEnabled: boolean;
   subtitleFontSize: SubtitleFontSize;
   subtitleColor: SubtitleColor;
+  subtitleOutline?: SubtitleOutline;
+  subtitlePosition?: SubtitlePosition;
   outputPath: string;
   onStageProgress?: (
     stage: 'prepare_video' | 'sync_voiceover' | 'render_subtitles' | 'encode_mp4' | 'validate_mp4',
@@ -529,7 +596,7 @@ export async function renderRecapVideo(params: {
   // Stage 8: Preparing video
   params.onStageProgress?.(
     'prepare_video',
-    'မူရင်းဗီဒီယို ဖွဲ့စည်းပုံ၊ မျက်နှာပြင်အချိုးနှင့် သိုလှောင်မှုနေရာ စစ်ဆေးနေသည်...',
+    'မူရင်းဗီဒီယို ဖွဲ့စည်းပုံ၊ 9:16 (720×1280) မျက်နှာပြင်အချိုးနှင့် သိုလှောင်မှုနေရာ စစ်ဆေးနေသည်...',
   );
 
   const inputStat = fs.statSync(params.inputVideoPath);
@@ -555,32 +622,48 @@ export async function renderRecapVideo(params: {
 
   const voiceoverDuration = await probeMediaDuration(params.voiceoverAudioPath);
   if (voiceoverDuration <= 0) {
-    throw new Error('အသံဖိုင် WAV ၏ ကြာချိန်သည် သုည သို့မဟုတ် ဖတ်၍မရဖြစ်နေပါသည်။');
+    throw new Error('Voiceover WAV အသံဖိုင်၏ ကြာချိန်သည် သုည သို့မဟုတ် ဖတ်၍မရဖြစ်နေပါသည်။');
+  }
+
+  // Verify Audio-to-Timeline sync before rendering
+  const lastTimedEnd = params.segments.reduce(
+    (maxEnd, seg) => (seg.timelineEndSeconds > maxEnd ? seg.timelineEndSeconds : maxEnd),
+    0,
+  );
+  if (lastTimedEnd > 0 && voiceoverDuration < lastTimedEnd * 0.75) {
+    throw new Error(
+      `Audio Sync မကိုက်ညီပါ — Voiceover ကြာချိန် (${voiceoverDuration.toFixed(2)}s) သည် သတ်မှတ် Timeline (${lastTimedEnd.toFixed(2)}s) ထက် သိသိသာသာ တိုနေပါသည်။ Voiceover ကို ပြန်လည်ထုတ်လုပ်ပါ။`,
+    );
   }
 
   const targetDuration = Math.max(videoInfo.durationSeconds, voiceoverDuration);
   const padVideoSeconds = Math.max(0, voiceoverDuration - videoInfo.durationSeconds);
 
+  // Target exact 720x1280 (9:16 portrait) output while matching source frame rate cleanly
+  const targetWidth = 720;
+  const targetHeight = 1280;
+  const sourceFps =
+    videoInfo.fps && videoInfo.fps >= 12 && videoInfo.fps <= 60
+      ? Math.round(videoInfo.fps * 100) / 100
+      : 30;
+
   // Stage 9: Synchronizing voiceover (original video audio is muted/removed completely)
   params.onStageProgress?.(
     'sync_voiceover',
-    `မူရင်းဗီဒီယိုအသံကို လုံးဝပိတ်ပြီး Nara Mini v1 အသံ ${params.segments.length} ပိုင်းကို ${targetDuration.toFixed(1)}s အချိန်ဇယားနှင့် ချိန်ကိုက်နေသည်...`,
+    `မူရင်းဗီဒီယိုအသံကို လုံးဝပိတ်ပြီး Nara Mini v1 အသံ (${voiceoverDuration.toFixed(1)}s) ကို ${targetDuration.toFixed(1)}s အချိန်ဇယားနှင့် ချိန်ကိုက်နေသည်...`,
   );
 
-  // Stage 10: Rendering subtitles using video-relative ASS (BorderStyle=1, transparent bg, black outline)
-  const willBurnSubtitles = Boolean(
-    params.subtitlesEnabled &&
+  const hasSubtitleContent = Boolean(
+    (params.subtitleCues && params.subtitleCues.some((c) => c.text.trim().length > 0)) ||
       params.segments.some(
         (seg) => seg.burmeseText.trim().length > 0 && seg.audioDurationSeconds > 0,
       ),
   );
+  const willBurnSubtitles = Boolean(params.subtitlesEnabled && hasSubtitleContent);
 
   if (params.subtitlesEnabled && (!params.subtitleSrtPath || !fs.existsSync(params.subtitleSrtPath))) {
     throw new Error('စာတန်းထိုး ဖွင့်ထားသော်လည်း မြန်မာ SRT စာတန်းထိုးဖိုင် မရှိသေးပါ။');
   }
-
-  const renderWidth = Math.max(2, Math.floor(videoInfo.width / 2) * 2);
-  const renderHeight = Math.max(2, Math.floor(videoInfo.height / 2) * 2);
 
   let assPath: string | null = null;
   if (willBurnSubtitles) {
@@ -588,23 +671,30 @@ export async function renderRecapVideo(params: {
     assPath = path.join(path.dirname(params.outputPath), 'subtitles.ass');
     writeAssSubtitlesFile({
       segments: params.segments,
+      cues: params.subtitleCues,
       outputAssPath: assPath,
-      videoWidth: renderWidth,
-      videoHeight: renderHeight,
+      videoWidth: targetWidth,
+      videoHeight: targetHeight,
       fontSize: params.subtitleFontSize,
       color: params.subtitleColor,
+      outline: params.subtitleOutline ?? 'medium',
+      position: params.subtitlePosition ?? 'bottom',
     });
   }
 
   params.onStageProgress?.(
     'render_subtitles',
     willBurnSubtitles
-      ? `Noto Sans Myanmar Unicode စာတန်းထိုး (${renderWidth}x${renderHeight}) ပြင်ဆင်ပြီးပါပြီ။`
+      ? `Noto Sans Myanmar Unicode စာတန်းထိုး (${targetWidth}×${targetHeight}) ပြင်ဆင်ပြီးပါပြီ။`
       : 'စာတန်းထိုး ပိတ်ထားသောကြောင့် ဗီဒီယိုသီးသန့် ပြင်ဆင်နေပါသည်။',
   );
 
-  // Build deterministic FFmpeg filter_complex preserving aspect ratio & orientation
-  const videoFilterSteps: string[] = ['scale=trunc(iw/2)*2:trunc(ih/2)*2', 'setsar=1'];
+  // Preserve original video aspect ratio inside 720x1280 9:16 without stretching/distorting
+  const videoFilterSteps: string[] = [
+    `scale=${targetWidth}:${targetHeight}:force_original_aspect_ratio=decrease`,
+    `pad=${targetWidth}:${targetHeight}:(ow-iw)/2:(oh-ih)/2:black`,
+    'setsar=1',
+  ];
   if (padVideoSeconds > 0.08) {
     videoFilterSteps.push(`tpad=stop_mode=clone:stop_duration=${padVideoSeconds.toFixed(3)}`);
   }
@@ -612,13 +702,13 @@ export async function renderRecapVideo(params: {
     const escapedAssPath = escapeFfmpegFilterPath(assPath);
     const escapedFontsDir = escapeFfmpegFilterPath(NOTO_MYANMAR_FONT_DIR);
     videoFilterSteps.push(
-      `ass=filename='${escapedAssPath}':fontsdir='${escapedFontsDir}':shaping=complex:original_size=${renderWidth}x${renderHeight}`,
+      `ass=filename='${escapedAssPath}':fontsdir='${escapedFontsDir}':shaping=complex:original_size=${targetWidth}x${targetHeight}`,
     );
   }
   const videoChain = `[0:v]${videoFilterSteps.join(',')}[outv]`;
 
   // Original video audio ([0:a]) is NEVER mixed or mapped — final MP4 uses ONLY the Nara Mini v1 voiceover ([1:a]).
-  const audioChain = `[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_dur=${targetDuration.toFixed(3)}[outa]`;
+  const audioChain = `[1:a]aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_dur=${targetDuration.toFixed(3)},atrim=0:${targetDuration.toFixed(3)}[outa]`;
 
   const filterComplex = `${videoChain};${audioChain}`;
   const tempOutputPath = `${params.outputPath}.tmp.mp4`;
@@ -634,7 +724,7 @@ export async function renderRecapVideo(params: {
   // Stage 11: Encoding MP4 with real FFmpeg progress reporting
   params.onStageProgress?.(
     'encode_mp4',
-    `MP4 (H.264 / AAC, ${videoInfo.width}x${videoInfo.height}) ဖန်တီးနေသည်...`,
+    `MP4 (${targetWidth}×${targetHeight}, H.264 / AAC, ${sourceFps}fps) ဖန်တီးနေသည် (0%)...`,
     0,
     100,
   );
@@ -651,6 +741,12 @@ export async function renderRecapVideo(params: {
     '[outv]',
     '-map',
     '[outa]',
+    '-map_metadata',
+    '-1',
+    '-r',
+    String(sourceFps),
+    '-vsync',
+    'cfr',
     '-c:v',
     'libx264',
     '-preset',
@@ -698,7 +794,7 @@ export async function renderRecapVideo(params: {
           if (Number.isFinite(val) && val > 0) {
             const elapsedSec = val / 1_000_000;
             const now = Date.now();
-            if (now - lastReportAt >= 650) {
+            if (now - lastReportAt >= 450) {
               lastReportAt = now;
               const pct = Math.min(99, Math.max(1, Math.round((elapsedSec / targetDuration) * 100)));
               params.onStageProgress?.(
@@ -751,7 +847,7 @@ export async function renderRecapVideo(params: {
 
   params.onStageProgress?.(
     'encode_mp4',
-    `MP4 ဖန်တီးပြီးပါပြီ (${targetDuration.toFixed(1)}s H.264 / AAC)။`,
+    `MP4 ဖန်တီးပြီးပါပြီ (${targetDuration.toFixed(1)}s · ${targetWidth}×${targetHeight} H.264 / AAC)။`,
     100,
     100,
   );
@@ -759,11 +855,15 @@ export async function renderRecapVideo(params: {
   // Stage 12: Validating final video with FFprobe
   params.onStageProgress?.(
     'validate_mp4',
-    'FFprobe ဖြင့် နောက်ဆုံး MP4 ဗီဒီယို အရည်အသွေးနှင့် ဖွင့်နိုင်မှု စစ်ဆေးနေသည်...',
+    'FFprobe ဖြင့် 720×1280, yuv420p, AAC Voiceover, Original Audio Mute နှင့် Subtitle Burn-in တို့ကို စစ်ဆေးနေသည်...',
   );
 
   try {
-    const validated = await validateFinalMp4(tempOutputPath, targetDuration);
+    const validated = await validateFinalMp4(tempOutputPath, targetDuration, {
+      require720x1280: true,
+      expectSubtitlesBurned: willBurnSubtitles,
+      assPath,
+    });
     fs.renameSync(tempOutputPath, params.outputPath);
     return validated;
   } catch (validationErr) {

@@ -726,6 +726,23 @@ export function SettingsPage({
               </div>
             </dl>
           </div>
+
+          <div className="rounded-2xl bg-sky-50/60 border border-sky-200 p-5 space-y-2.5">
+            <h2 className="text-sm font-semibold text-sky-950">
+              API အသုံးပြုမှု နှင့် Free / Rate Limit သတိပြုရန်
+            </h2>
+            <ul className="space-y-1.5 text-xs text-sky-900/90 leading-relaxed list-disc pl-4">
+              <li>
+                <strong>Groq API:</strong> Free Tier တွင် တစ်မိနစ်လျှင် Request နှင့် Token Rate Limit ကန့်သတ်ချက်ရှိပါသည်။
+              </li>
+              <li>
+                <strong>AssemblyAI:</strong> Free Credit ကုန်ဆုံးပါက Account Plan ပေါ်မူတည်၍ ကန့်သတ်ချက် ရှိနိုင်ပါသည်။
+              </li>
+              <li>
+                <strong>Nara Mini V1:</strong> YeeNyunn/nara-mini-v1 ကို Local ONNX CPU ဖြင့် Backend တွင် စမ်းသပ်/သုံးစွဲနိုင်သော်လည်း အခမဲ့ Cloud TTS Hosting အမြဲဖွင့်ပေးထားခြင်း မရှိပါ။ Remote Endpoint သုံးလိုပါက ကိုယ်ပိုင် Gradio / Hugging Face Space URL ထည့်သွင်းရပါမည်။
+              </li>
+            </ul>
+          </div>
         </div>
       </div>
     </div>

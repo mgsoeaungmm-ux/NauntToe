@@ -56,18 +56,75 @@ const FALLBACK_VOICES: NaraVoiceOption[] = [
   },
 ];
 
+const ACTIVE_PROJECT_STORAGE_KEY = 'nt_recap_active_project_id';
+const ACTIVE_SCREEN_STORAGE_KEY = 'nt_recap_active_screen';
+const VALID_SCREENS = new Set<ScreenId>([
+  'dashboard',
+  'import',
+  'analysis',
+  'script',
+  'voiceover',
+  'subtitles',
+  'preview',
+  'export',
+  'history',
+  'settings',
+]);
+
+function readStoredScreen(): ScreenId {
+  try {
+    const raw = window.localStorage.getItem(ACTIVE_SCREEN_STORAGE_KEY) as ScreenId | null;
+    if (raw && VALID_SCREENS.has(raw)) {
+      return raw;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'dashboard';
+}
+
+function readStoredProjectId(): string | null {
+  try {
+    return window.localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
-  const [activeScreen, setActiveScreen] = useState<ScreenId>('dashboard');
+  const [activeScreen, setActiveScreen] = useState<ScreenId>(() => readStoredScreen());
   const [projects, setProjects] = useState<RecapProject[]>([]);
   const [projectsLoading, setProjectsLoading] = useState(true);
 
   const [settingsStatus, setSettingsStatus] = useState<SettingsStatusResponse | null>(null);
   const [settingsLoading, setSettingsLoading] = useState(true);
 
-  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(() =>
+    readStoredProjectId(),
+  );
   const [studioSettings, setStudioSettings] = useState<StudioSettings>(
     DEFAULT_STUDIO_SETTINGS,
   );
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(ACTIVE_SCREEN_STORAGE_KEY, activeScreen);
+    } catch {
+      // ignore storage errors
+    }
+  }, [activeScreen]);
+
+  useEffect(() => {
+    try {
+      if (activeProjectId) {
+        window.localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, activeProjectId);
+      } else {
+        window.localStorage.removeItem(ACTIVE_PROJECT_STORAGE_KEY);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [activeProjectId]);
 
   const loadInitialData = useCallback(async () => {
     setProjectsLoading(true);
@@ -79,10 +136,23 @@ export default function App() {
       ]);
       setProjects(loadedProjects);
       setSettingsStatus(loadedStatus);
-      setStudioSettings((prev) => ({
-        ...prev,
-        voiceId: loadedStatus.defaultVoiceId || prev.voiceId,
-      }));
+
+      const storedId = readStoredProjectId();
+      const restored = storedId
+        ? loadedProjects.find((project) => project.id === storedId) ?? null
+        : null;
+      if (restored) {
+        setActiveProjectId(restored.id);
+        setStudioSettings(restored.settings);
+      } else {
+        if (storedId) {
+          setActiveProjectId(null);
+        }
+        setStudioSettings((prev) => ({
+          ...prev,
+          voiceId: loadedStatus.defaultVoiceId || prev.voiceId,
+        }));
+      }
     } catch {
       // Handled smoothly by empty/retry states in UI
     } finally {
@@ -260,6 +330,7 @@ export default function App() {
         <RenderExportPage
           project={activeProject}
           voices={voices}
+          onProjectUpdated={handleProjectSaved}
           onNavigate={handleNavigate}
         />
       )}

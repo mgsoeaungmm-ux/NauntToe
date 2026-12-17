@@ -1,6 +1,19 @@
 import {useState} from 'react';
-import {Activity, Film, FolderOpen, Play, Plus, Trash2} from 'lucide-react';
-import {resolveApiUrl} from '../lib/api';
+import {
+  Activity,
+  Download,
+  Film,
+  FolderOpen,
+  Loader2,
+  Play,
+  Plus,
+  Trash2,
+} from 'lucide-react';
+import {
+  buildFinalMp4DownloadName,
+  resolveApiUrl,
+  verifyAndDownloadFinalMp4,
+} from '../lib/api';
 import {
   formatDuration,
   formatFileSize,
@@ -26,6 +39,9 @@ export function ProjectHistoryPage({
 }: ProjectHistoryPageProps) {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [downloadPercent, setDownloadPercent] = useState(0);
+  const [statusNote, setStatusNote] = useState<{ok: boolean; text: string} | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   async function handleConfirmDelete(id: string) {
@@ -38,6 +54,32 @@ export function ProjectHistoryPage({
       setError(err instanceof Error ? err.message : 'ပရောဂျက်ကို ဖျက်၍မရပါ။');
     } finally {
       setDeletingId(null);
+    }
+  }
+
+  async function handleDirectDownload(project: RecapProject) {
+    if (!project.finalDownloadUrl || downloadingId) return;
+    setDownloadingId(project.id);
+    setDownloadPercent(0);
+    setError(null);
+    setStatusNote(null);
+    try {
+      const filename = buildFinalMp4DownloadName(project.title);
+      const info = await verifyAndDownloadFinalMp4(
+        project.finalDownloadUrl,
+        filename,
+        {
+          onProgress: (pct) => setDownloadPercent(pct),
+        },
+      );
+      setStatusNote({
+        ok: true,
+        text: `ဒေါင်းလုဒ်ပြီးဆုံး — ${info.saveLocationText}`,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'MP4 ဒေါင်းလုဒ် မအောင်မြင်ပါ။');
+    } finally {
+      setDownloadingId(null);
     }
   }
 
@@ -69,6 +111,15 @@ export function ProjectHistoryPage({
           className="rounded-xl bg-red-50 border border-red-200 p-4 text-sm text-red-700"
         >
           {error}
+        </div>
+      )}
+
+      {statusNote && (
+        <div
+          role="status"
+          className="rounded-xl bg-sky-50 border border-sky-200 p-4 text-xs md:text-sm text-sky-900 font-mono break-all"
+        >
+          {statusNote.text}
         </div>
       )}
 
@@ -111,6 +162,7 @@ export function ProjectHistoryPage({
           {projects.map((project) => {
             const confirming = confirmDeleteId === project.id;
             const deleting = deletingId === project.id;
+            const isDownloadingRow = downloadingId === project.id;
             const hasFinalMp4 =
               project.status === 'completed' && Boolean(project.finalMp4Url);
 
@@ -125,10 +177,10 @@ export function ProjectHistoryPage({
                       src={resolveApiUrl(project.thumbnailUrl)}
                       alt={project.title}
                       referrerPolicy="no-referrer"
-                      className="w-12 h-12 rounded-xl object-cover border border-slate-200 shrink-0 bg-slate-100"
+                      className="w-12 h-16 rounded-xl object-cover border border-slate-200 shrink-0 bg-slate-100"
                     />
                   ) : (
-                    <div className="w-12 h-12 rounded-xl bg-sky-50 border border-sky-100 flex items-center justify-center shrink-0">
+                    <div className="w-12 h-16 rounded-xl bg-sky-50 border border-sky-100 flex items-center justify-center shrink-0">
                       <Film className="w-5 h-5 text-sky-600" aria-hidden="true" />
                     </div>
                   )}
@@ -139,14 +191,26 @@ export function ProjectHistoryPage({
                     <p className="text-xs text-slate-500 font-mono truncate">
                       <span>{project.filename}</span>
                       <span className="mx-1.5" aria-hidden="true">·</span>
-                      <span>{formatFileSize(project.fileSize)}</span>
+                      <span>
+                        မူရင်း {formatFileSize(project.fileSize)}
+                        {project.finalFileSize
+                          ? ` / Final MP4 ${formatFileSize(project.finalFileSize)}`
+                          : ''}
+                      </span>
                       <span className="mx-1.5" aria-hidden="true">·</span>
                       <span>
                         {project.durationSeconds > 0
                           ? formatDuration(project.durationSeconds)
                           : '--:--'}
                       </span>
-                      {project.width && project.height ? (
+                      {project.finalWidth && project.finalHeight ? (
+                        <>
+                          <span className="mx-1.5" aria-hidden="true">·</span>
+                          <span>
+                            {project.finalWidth}×{project.finalHeight}
+                          </span>
+                        </>
+                      ) : project.width && project.height ? (
                         <>
                           <span className="mx-1.5" aria-hidden="true">·</span>
                           <span>
@@ -182,14 +246,33 @@ export function ProjectHistoryPage({
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
                   {hasFinalMp4 ? (
-                    <button
-                      type="button"
-                      onClick={() => onOpenProject(project, 'export')}
-                      className="min-h-[44px] px-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs md:text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
-                    >
-                      <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
-                      <span>ကြည့်ရှု / ဒေါင်းလုဒ်</span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => onOpenProject(project, 'export')}
+                        className="min-h-[44px] px-3.5 rounded-xl bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-800 text-xs md:text-sm font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+                      >
+                        <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+                        <span>ကြည့်ရှုမည်</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(downloadingId)}
+                        onClick={() => void handleDirectDownload(project)}
+                        className="min-h-[44px] px-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs md:text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+                      >
+                        {isDownloadingRow ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                        )}
+                        <span>
+                          {isDownloadingRow
+                            ? `${downloadPercent}%`
+                            : 'MP4 ဒေါင်းလုဒ်'}
+                        </span>
+                      </button>
+                    </>
                   ) : (
                     <button
                       type="button"

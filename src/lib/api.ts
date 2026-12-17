@@ -222,17 +222,36 @@ export async function renderProjectApi(
   return parseJson<{project: RecapProject}>(res);
 }
 
+export function buildFinalMp4DownloadName(projectTitle: string): string {
+  const slug =
+    projectTitle
+      .normalize('NFKD')
+      .replace(/[^\x20-\x7E]/g, '')
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '') || 'Project';
+  return `NT_Recap_${slug}.mp4`;
+}
+
+export interface DownloadResultInfo {
+  filename: string;
+  bytes: number;
+  saveLocationText: string;
+}
+
 export async function verifyAndDownloadFinalMp4(
   downloadUrl: string,
   suggestedFilename: string,
-): Promise<void> {
+  options: {
+    onProgress?: (percent: number, loadedBytes: number, totalBytes: number) => void;
+  } = {},
+): Promise<DownloadResultInfo> {
   const resolvedUrl = resolveApiUrl(downloadUrl);
-  const headRes = await fetch(resolvedUrl, {method: 'HEAD'});
-  if (!headRes.ok) {
-    let errorMessage = `ဒေါင်းလုဒ် မအောင်မြင်ပါ (HTTP ${headRes.status})။`;
+  const response = await fetch(resolvedUrl, {method: 'GET'});
+
+  if (!response.ok) {
+    let errorMessage = `ဒေါင်းလုဒ် မအောင်မြင်ပါ (HTTP ${response.status})။`;
     try {
-      const errRes = await fetch(resolvedUrl);
-      const text = await errRes.text();
+      const text = await response.text();
       const parsed = JSON.parse(text) as {error?: string};
       if (parsed.error) {
         errorMessage = parsed.error;
@@ -243,20 +262,73 @@ export async function verifyAndDownloadFinalMp4(
     throw new Error(errorMessage);
   }
 
-  const contentType = headRes.headers.get('content-type') ?? '';
+  const contentType = response.headers.get('content-type') ?? '';
   if (!contentType.toLowerCase().includes('video/mp4')) {
     throw new Error(
       `ဒေါင်းလုဒ်ဖိုင် အမျိုးအစား မမှန်ကန်ပါ (${contentType || 'unknown'})။ video/mp4 ဖြစ်ရန် လိုအပ်ပါသည်။`,
     );
   }
 
-  const link = document.createElement('a');
-  link.href = resolvedUrl;
-  link.download = suggestedFilename;
-  link.style.display = 'none';
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
+  const totalBytesHeader = Number(response.headers.get('content-length') ?? '0');
+  const totalBytes = Number.isFinite(totalBytesHeader) && totalBytesHeader > 0
+    ? totalBytesHeader
+    : 0;
+
+  let blob: Blob;
+  if (response.body) {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array<ArrayBuffer>[] = [];
+    let loadedBytes = 0;
+
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      if (value) {
+        const copy = new Uint8Array(value.byteLength);
+        copy.set(value);
+        chunks.push(copy);
+        loadedBytes += value.byteLength;
+        if (options.onProgress) {
+          const pct =
+            totalBytes > 0
+              ? Math.min(99, Math.round((loadedBytes / totalBytes) * 100))
+              : 50;
+          options.onProgress(pct, loadedBytes, totalBytes);
+        }
+      }
+    }
+
+    blob = new Blob(chunks, {type: 'video/mp4'});
+  } else {
+    blob = await response.blob();
+  }
+
+  if (blob.size <= 0) {
+    throw new Error('ဒေါင်းလုဒ်ဖိုင် အရွယ်အစား 0 bytes ဖြစ်နေပါသည်။');
+  }
+
+  options.onProgress?.(100, blob.size, blob.size);
+
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement('a');
+    link.href = objectUrl;
+    link.download = suggestedFilename;
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  } finally {
+    window.setTimeout(() => {
+      URL.revokeObjectURL(objectUrl);
+    }, 30000);
+  }
+
+  return {
+    filename: suggestedFilename,
+    bytes: blob.size,
+    saveLocationText: `Downloads/${suggestedFilename} (ဖိုင်အမည်တူ ရှိနှင့်ပြီးဖြစ်ပါက မဖျက်ဘဲ အလိုအလျောက် အမည်ခွဲ သိမ်းဆည်းပါမည်)`,
+  };
 }
 
 export async function deleteProjectApi(id: string): Promise<void> {

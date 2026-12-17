@@ -168,6 +168,11 @@ export interface RecapProject {
   finalHeight: number | null;
   finalVideoCodec: string | null;
   finalAudioCodec: string | null;
+  finalPixFmt?: string | null;
+  finalFps?: number | null;
+  finalAudioStreamCount?: number | null;
+  finalOriginalAudioMuted?: boolean;
+  finalSubtitlesBurned?: boolean;
   extractedAudioPath: string | null;
   transcript: ProjectTranscript | null;
   storySummary: string | null;

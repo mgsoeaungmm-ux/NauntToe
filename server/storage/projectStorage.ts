@@ -186,6 +186,11 @@ function normalizeProject(raw: Partial<RecapProject>): RecapProject {
     finalHeight: raw.finalHeight ?? null,
     finalVideoCodec: raw.finalVideoCodec ?? null,
     finalAudioCodec: raw.finalAudioCodec ?? null,
+    finalPixFmt: raw.finalPixFmt ?? null,
+    finalFps: raw.finalFps ?? null,
+    finalAudioStreamCount: raw.finalAudioStreamCount ?? null,
+    finalOriginalAudioMuted: raw.finalOriginalAudioMuted ?? false,
+    finalSubtitlesBurned: raw.finalSubtitlesBurned ?? false,
     extractedAudioPath: raw.extractedAudioPath ?? null,
     transcript: raw.transcript ?? null,
     storySummary: raw.storySummary ?? null,
@@ -289,6 +294,11 @@ export function createProject(params: {
     finalHeight: null,
     finalVideoCodec: null,
     finalAudioCodec: null,
+    finalPixFmt: null,
+    finalFps: null,
+    finalAudioStreamCount: null,
+    finalOriginalAudioMuted: false,
+    finalSubtitlesBurned: false,
     extractedAudioPath: null,
     transcript: null,
     storySummary: null,
@@ -335,6 +345,11 @@ export function updateProject(
       | 'finalHeight'
       | 'finalVideoCodec'
       | 'finalAudioCodec'
+      | 'finalPixFmt'
+      | 'finalFps'
+      | 'finalAudioStreamCount'
+      | 'finalOriginalAudioMuted'
+      | 'finalSubtitlesBurned'
       | 'extractedAudioPath'
       | 'transcript'
       | 'storySummary'
@@ -397,4 +412,111 @@ export function deleteProject(id: string): boolean {
     }
   }
   return true;
+}
+
+const INTERRUPTED_STATUSES = new Set([
+  'queued',
+  'extracting_audio',
+  'transcribing',
+  'understanding',
+  'scripting',
+  'synthesizing',
+  'subtitling',
+  'rendering',
+]);
+
+/**
+ * Cleans up leftover temporary render/audio files and recovers projects
+ * that were mid-processing if the app/server restarted unexpectedly.
+ */
+export function recoverInterruptedProjects(): number {
+  const projects = readProjectsFile();
+  let recoveredCount = 0;
+
+  const updated = projects.map((project) => {
+    const artifactDir = path.resolve(PROJECTS_ARTIFACTS_DIR, path.basename(project.id));
+    if (fs.existsSync(artifactDir)) {
+      try {
+        for (const entry of fs.readdirSync(artifactDir)) {
+          if (entry.endsWith('.tmp.mp4') || entry.endsWith('.tempo.wav')) {
+            try {
+              fs.unlinkSync(path.join(artifactDir, entry));
+            } catch {
+              // ignore individual temp cleanup error
+            }
+          }
+        }
+      } catch {
+        // ignore directory scan error
+      }
+    }
+
+    if (!INTERRUPTED_STATUSES.has(project.status)) {
+      return project;
+    }
+
+    recoveredCount++;
+    const hasCompletedMp4 =
+      Boolean(project.finalMp4Path) &&
+      fs.existsSync(project.finalMp4Path!) &&
+      fs.statSync(project.finalMp4Path!).size > 0;
+
+    if (hasCompletedMp4) {
+      return {
+        ...project,
+        status: 'completed' as const,
+        statusNote: 'ဆာဗာ ပြန်လည်စတင်ပြီးနောက် နောက်ဆုံး MP4 ဖိုင်ကို ပြန်လည်ရယူပြီးပါပြီ။',
+        errorMessage: null,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+
+    const hasPart2Outputs =
+      Boolean(project.combinedVoiceoverPath) &&
+      fs.existsSync(project.combinedVoiceoverPath!) &&
+      project.segments.length > 0;
+
+    const resetStages = project.pipelineStages.map((st, idx) => {
+      if (hasPart2Outputs && idx < 7) {
+        return st.status === 'in_progress'
+          ? {...st, status: 'completed' as const}
+          : st;
+      }
+      if (st.status === 'in_progress') {
+        return {
+          ...st,
+          status: 'pending' as const,
+          detail: 'App/Server ပြန်လည်စတင်သဖြင့် ပြန်လည်လုပ်ဆောင်ရန် အသင့်ဖြစ်နေပါသည်။',
+        };
+      }
+      return st;
+    });
+
+    if (hasPart2Outputs) {
+      return {
+        ...project,
+        status: 'ready_for_render' as const,
+        statusNote:
+          'App ပြန်လည်စတင်ပြီးနောက် Part 2 ဒေတာများကို ပြန်လည်ရယူပြီး 720×1280 Render လုပ်ရန် အသင့်ဖြစ်နေပါပြီ။',
+        errorMessage: null,
+        pipelineStages: resetStages,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+
+    return {
+      ...project,
+      status: 'uploaded' as const,
+      statusNote:
+        'လုပ်ဆောင်နေစဉ် App ပိတ်သွားသဖြင့် ပြန်လည်စတင်ရန် အသင့်အနေအထားသို့ ပြန်လည်ရယူပြီးပါပြီ။',
+      errorMessage: null,
+      pipelineStages: resetStages,
+      updatedAt: new Date().toISOString(),
+    };
+  });
+
+  if (recoveredCount > 0) {
+    writeProjectsFile(updated);
+  }
+  return recoveredCount;
 }

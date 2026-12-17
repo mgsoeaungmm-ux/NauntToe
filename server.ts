@@ -3,7 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express, {type NextFunction, type Request, type Response} from 'express';
 import {createApiRouter} from './server/routes/api.ts';
-import {ensureStorageDirectories} from './server/storage/projectStorage.ts';
+import {
+  ensureStorageDirectories,
+  recoverInterruptedProjects,
+} from './server/storage/projectStorage.ts';
 import {logger} from './server/utils/logger.ts';
 
 const PORT = 3000;
@@ -31,6 +34,10 @@ function corsMiddleware(req: Request, res: Response, next: NextFunction): void {
 
 async function startServer(): Promise<void> {
   ensureStorageDirectories();
+  const recovered = recoverInterruptedProjects();
+  if (recovered > 0) {
+    logger.info('Recovery', `Recovered ${recovered} interrupted project(s) on startup`);
+  }
 
   const app = express();
   app.set('trust proxy', 1);

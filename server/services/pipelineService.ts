@@ -21,6 +21,7 @@ import {
   applySafeAudioTempoToWav,
   assembleVoiceoverTimelineWav,
   extractAudioForTranscription,
+  renderRecapVideo,
 } from './ffmpegService.ts';
 import {
   condenseBurmeseSegmentWithGroq,
@@ -653,6 +654,151 @@ export async function runRecapPipelinePart2(projectId: string): Promise<void> {
 
     commit({
       status: isBlocked ? 'blocked' : 'error',
+      statusNote: message,
+      errorMessage: message,
+      pipelineStages: failedStages,
+    });
+  } finally {
+    runningJobs.delete(projectId);
+  }
+}
+
+export async function runRenderPipelinePart3Only(projectId: string): Promise<void> {
+  if (runningJobs.has(projectId)) {
+    return;
+  }
+
+  const initial = getProjectById(projectId);
+  if (!initial) {
+    return;
+  }
+
+  runningJobs.add(projectId);
+
+  const part2Stages = initial.pipelineStages.slice(0, 7).map((st) =>
+    st.status === 'pending' || st.status === 'in_progress'
+      ? {...st, status: 'completed' as const}
+      : st,
+  );
+  let stages: PipelineStageState[] = [...part2Stages, ...createPart3PendingStages()];
+  let currentStage: PipelineStageId = 'prepare_video';
+
+  const commit = (patch: Partial<RecapProject>) => {
+    updateProject(projectId, patch);
+  };
+
+  try {
+    const videoPath = resolveSafeUploadPath(initial.storedFilename);
+    if (!videoPath || !fs.existsSync(videoPath)) {
+      throw new Error('တင်ထားသော မူရင်းဗီဒီယိုဖိုင်ကို ဆာဗာပေါ်တွင် ရှာမတွေ့ပါ။');
+    }
+
+    const voiceoverPath = resolveSafeProjectArtifactPath(
+      projectId,
+      initial.combinedVoiceoverPath,
+    );
+    if (!voiceoverPath || !fs.existsSync(voiceoverPath)) {
+      throw new Error('ချိန်ကိုက်ထားသော Nara Mini v1 Voiceover အသံဖိုင် မရှိသေးပါ။');
+    }
+
+    const subtitlePath = initial.subtitleFilePath
+      ? resolveSafeProjectArtifactPath(projectId, initial.subtitleFilePath)
+      : null;
+
+    const artifactDir = getProjectArtifactDir(projectId);
+    const finalMp4Path = path.join(artifactDir, 'final_recap.mp4');
+
+    commit({
+      status: 'rendering',
+      statusNote: '720×1280 (9:16) MP4 Render လုပ်ငန်းစဉ် စတင်နေသည်...',
+      errorMessage: null,
+      pipelineStages: stages,
+    });
+
+    const validated = await renderRecapVideo({
+      inputVideoPath: videoPath,
+      voiceoverAudioPath: voiceoverPath,
+      segments: initial.segments,
+      subtitleCues: initial.subtitles,
+      subtitleSrtPath: subtitlePath,
+      subtitlesEnabled: initial.settings.subtitlesEnabled,
+      subtitleFontSize: initial.settings.subtitleFontSize,
+      subtitleColor: initial.settings.subtitleColor,
+      subtitleOutline: initial.settings.subtitleOutline,
+      subtitlePosition: initial.settings.subtitlePosition,
+      outputPath: finalMp4Path,
+      onStageProgress: (stageId, detail, progressCurrent, progressTotal) => {
+        currentStage = stageId;
+        const idx = stages.findIndex((s) => s.id === stageId);
+        stages = stages.map((st, sIdx) => {
+          if (sIdx < idx && st.status === 'in_progress') {
+            return {...st, status: 'completed' as const};
+          }
+          if (st.id === stageId) {
+            return {
+              ...st,
+              status:
+                progressCurrent === 100 && progressTotal === 100
+                  ? ('completed' as const)
+                  : ('in_progress' as const),
+              detail,
+              progressCurrent,
+              progressTotal,
+            };
+          }
+          return st;
+        });
+
+        commit({
+          status: 'rendering',
+          statusNote: detail,
+          pipelineStages: stages,
+        });
+      },
+    });
+
+    stages = stages.map((st) => ({
+      ...st,
+      status: 'completed' as const,
+      progressCurrent: st.id === 'encode_mp4' ? 100 : st.progressCurrent,
+      progressTotal: st.id === 'encode_mp4' ? 100 : st.progressTotal,
+    }));
+    stages = updateStageList(
+      stages,
+      'validate_mp4',
+      'completed',
+      `FFprobe စစ်ဆေးမှု အောင်မြင်သည် — ${validated.width}×${validated.height}, ${validated.videoCodec.toUpperCase()} (${validated.pixFmt}) / ${validated.audioCodec.toUpperCase()}, Original Audio Muted${validated.subtitlesBurned ? ', Unicode Subtitle Burn-in' : ''}။`,
+    );
+
+    commit({
+      status: 'completed',
+      statusNote: `720×1280 MP4 ဖန်တီးမှု အောင်မြင်စွာ ပြီးဆုံးပါပြီ (${validated.durationSeconds.toFixed(1)}s)။`,
+      errorMessage: null,
+      finalMp4Path,
+      finalMp4Url: `/api/projects/${projectId}/final-video`,
+      finalDownloadUrl: `/api/projects/${projectId}/download`,
+      finalVideoDurationSeconds: validated.durationSeconds,
+      finalFileSize: validated.fileSize,
+      finalWidth: validated.width,
+      finalHeight: validated.height,
+      finalVideoCodec: validated.videoCodec,
+      finalAudioCodec: validated.audioCodec,
+      finalPixFmt: validated.pixFmt,
+      finalFps: validated.fps,
+      finalAudioStreamCount: validated.audioStreamCount,
+      finalOriginalAudioMuted: validated.originalAudioMuted,
+      finalSubtitlesBurned: validated.subtitlesBurned,
+      pipelineStages: stages,
+    });
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : 'MP4 Render လုပ်ဆောင်မှု မအောင်မြင်ပါ။';
+    const currentProject = getProjectById(projectId);
+    const baseStages = currentProject?.pipelineStages ?? stages;
+    const failedStages = updateStageList(baseStages, currentStage, 'failed', message);
+
+    commit({
+      status: 'error',
       statusNote: message,
       errorMessage: message,
       pipelineStages: failedStages,
