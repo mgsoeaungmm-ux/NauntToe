@@ -1,0 +1,302 @@
+import type {
+  NaraVoiceOption,
+  PreparationReport,
+  RecapProject,
+  SettingsStatusResponse,
+  StudioSettings,
+} from '../types/recap';
+
+const RUNTIME_API_URL_KEY = 'nt_recap_api_base_url';
+
+export function getConfiguredApiBaseUrl(): string {
+  const buildEnvUrl = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim();
+  if (buildEnvUrl) {
+    return buildEnvUrl.replace(/\/+$/, '');
+  }
+  try {
+    const saved = window.localStorage.getItem(RUNTIME_API_URL_KEY)?.trim();
+    if (saved) {
+      return saved.replace(/\/+$/, '');
+    }
+  } catch {
+    // ignore storage restriction
+  }
+  return '';
+}
+
+export function setRuntimeApiBaseUrl(url: string): void {
+  try {
+    const clean = url.trim().replace(/\/+$/, '');
+    if (clean) {
+      window.localStorage.setItem(RUNTIME_API_URL_KEY, clean);
+    } else {
+      window.localStorage.removeItem(RUNTIME_API_URL_KEY);
+    }
+  } catch {
+    // ignore storage restriction
+  }
+}
+
+export function resolveApiUrl(pathOrUrl: string): string {
+  if (!pathOrUrl) {
+    return '';
+  }
+  if (/^https?:\/\//i.test(pathOrUrl) || pathOrUrl.startsWith('blob:')) {
+    return pathOrUrl;
+  }
+  const base = getConfiguredApiBaseUrl();
+  if (!base) {
+    return pathOrUrl;
+  }
+  return pathOrUrl.startsWith('/') ? `${base}${pathOrUrl}` : `${base}/${pathOrUrl}`;
+}
+
+async function parseJson<T>(response: Response): Promise<T> {
+  const data = (await response.json()) as T & {error?: string};
+  if (!response.ok) {
+    throw new Error(data.error || `တောင်းဆိုမှု မအောင်မြင်ပါ (${response.status})`);
+  }
+  return data;
+}
+
+export async function fetchProjects(): Promise<RecapProject[]> {
+  const res = await fetch(resolveApiUrl('/api/projects'));
+  const data = await parseJson<{projects: RecapProject[]}>(res);
+  return data.projects;
+}
+
+export function uploadVideoProject(
+  file: File,
+  settings: StudioSettings,
+  options: {
+    durationSeconds?: number;
+    replaceProjectId?: string | null;
+    onProgress?: (percent: number) => void;
+  } = {},
+): Promise<RecapProject> {
+  return new Promise((resolve, reject) => {
+    const formData = new FormData();
+    formData.append('video', file);
+    formData.append('settings', JSON.stringify(settings));
+    if (typeof options.durationSeconds === 'number' && options.durationSeconds > 0) {
+      formData.append('durationSeconds', String(options.durationSeconds));
+    }
+    if (options.replaceProjectId) {
+      formData.append('replaceProjectId', options.replaceProjectId);
+    }
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', resolveApiUrl('/api/projects/upload'));
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && options.onProgress) {
+        const pct = Math.min(100, Math.round((event.loaded / event.total) * 100));
+        options.onProgress(pct);
+      }
+    };
+
+    xhr.onload = () => {
+      try {
+        const parsed = JSON.parse(xhr.responseText) as {
+          project?: RecapProject;
+          error?: string;
+        };
+        if (xhr.status >= 200 && xhr.status < 300 && parsed.project) {
+          resolve(parsed.project);
+        } else {
+          reject(new Error(parsed.error || `ဗီဒီယိုတင်မှု မအောင်မြင်ပါ (${xhr.status})`));
+        }
+      } catch {
+        reject(new Error(`ဗီဒီယိုတင်မှု မအောင်မြင်ပါ (${xhr.status})`));
+      }
+    };
+
+    xhr.onerror = () => {
+      reject(new Error('ဗီဒီယိုတင်နေစဉ် ကွန်ရက်ချိတ်ဆက်မှု အမှားဖြစ်ပေါ်ပါသည်။'));
+    };
+
+    xhr.send(formData);
+  });
+}
+
+export async function updateProjectApi(
+  id: string,
+  patch: {
+    title?: string;
+    durationSeconds?: number;
+    settings?: Partial<StudioSettings>;
+    segmentEdits?: Array<{id: string; burmeseText: string}>;
+  },
+): Promise<RecapProject> {
+  const res = await fetch(resolveApiUrl(`/api/projects/${encodeURIComponent(id)}`), {
+    method: 'PATCH',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(patch),
+  });
+  const data = await parseJson<{project: RecapProject}>(res);
+  return data.project;
+}
+
+export async function fetchProjectById(id: string): Promise<RecapProject> {
+  const res = await fetch(resolveApiUrl(`/api/projects/${encodeURIComponent(id)}`));
+  const data = await parseJson<{project: RecapProject}>(res);
+  return data.project;
+}
+
+export async function fetchPreparationChecks(
+  projectId?: string | null,
+): Promise<PreparationReport> {
+  const endpoint = projectId
+    ? `/api/projects/${encodeURIComponent(projectId)}/prepare`
+    : '/api/system/prepare';
+  const res = await fetch(resolveApiUrl(endpoint));
+  return parseJson<PreparationReport>(res);
+}
+
+export async function fetchSubtitlesText(id: string): Promise<string> {
+  const res = await fetch(
+    resolveApiUrl(`/api/projects/${encodeURIComponent(id)}/subtitles`),
+  );
+  if (!res.ok) {
+    throw new Error('စာတန်းထိုးဖိုင်ကို ဖွင့်၍မရပါ။');
+  }
+  return res.text();
+}
+
+export async function startProjectRecapApi(
+  id: string,
+  settings: StudioSettings,
+): Promise<{project: RecapProject}> {
+  const res = await fetch(
+    resolveApiUrl(`/api/projects/${encodeURIComponent(id)}/start`),
+    {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({settings}),
+    },
+  );
+  return parseJson<{project: RecapProject}>(res);
+}
+
+export async function renderProjectApi(
+  id: string,
+  settings?: StudioSettings,
+): Promise<{project: RecapProject}> {
+  const res = await fetch(
+    resolveApiUrl(`/api/projects/${encodeURIComponent(id)}/render`),
+    {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(settings ? {settings} : {}),
+    },
+  );
+  return parseJson<{project: RecapProject}>(res);
+}
+
+export async function verifyAndDownloadFinalMp4(
+  downloadUrl: string,
+  suggestedFilename: string,
+): Promise<void> {
+  const resolvedUrl = resolveApiUrl(downloadUrl);
+  const headRes = await fetch(resolvedUrl, {method: 'HEAD'});
+  if (!headRes.ok) {
+    let errorMessage = `ဒေါင်းလုဒ် မအောင်မြင်ပါ (HTTP ${headRes.status})။`;
+    try {
+      const errRes = await fetch(resolvedUrl);
+      const text = await errRes.text();
+      const parsed = JSON.parse(text) as {error?: string};
+      if (parsed.error) {
+        errorMessage = parsed.error;
+      }
+    } catch {
+      // Keep HTTP status error message
+    }
+    throw new Error(errorMessage);
+  }
+
+  const contentType = headRes.headers.get('content-type') ?? '';
+  if (!contentType.toLowerCase().includes('video/mp4')) {
+    throw new Error(
+      `ဒေါင်းလုဒ်ဖိုင် အမျိုးအစား မမှန်ကန်ပါ (${contentType || 'unknown'})။ video/mp4 ဖြစ်ရန် လိုအပ်ပါသည်။`,
+    );
+  }
+
+  const link = document.createElement('a');
+  link.href = resolvedUrl;
+  link.download = suggestedFilename;
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+
+export async function deleteProjectApi(id: string): Promise<void> {
+  const res = await fetch(resolveApiUrl(`/api/projects/${encodeURIComponent(id)}`), {
+    method: 'DELETE',
+  });
+  await parseJson<{ok: boolean}>(res);
+}
+
+export async function fetchSettingsStatus(): Promise<SettingsStatusResponse> {
+  const res = await fetch(resolveApiUrl('/api/settings/status'));
+  return parseJson<SettingsStatusResponse>(res);
+}
+
+export async function saveSettingsKeys(payload: {
+  groqApiKey?: string;
+  assemblyAiApiKey?: string;
+  hfToken?: string;
+  clearGroq?: boolean;
+  clearAssemblyAi?: boolean;
+  clearHfToken?: boolean;
+  defaultVoiceId?: string;
+  groqModel?: string;
+  naraEndpoint?: string;
+}): Promise<SettingsStatusResponse> {
+  const res = await fetch(resolveApiUrl('/api/settings/keys'), {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload),
+  });
+  return parseJson<SettingsStatusResponse>(res);
+}
+
+export async function testProviderConnection(
+  service: 'groq' | 'assemblyai' | 'nara',
+): Promise<{ok: boolean; connectionState?: 'CONNECTED' | 'NOT CONNECTED'; message: string}> {
+  const res = await fetch(resolveApiUrl('/api/settings/test-connection'), {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({service}),
+  });
+  return parseJson<{
+    ok: boolean;
+    connectionState?: 'CONNECTED' | 'NOT CONNECTED';
+    message: string;
+  }>(res);
+}
+
+export async function testNaraVoice(
+  voiceId: string,
+): Promise<{
+  ok: boolean;
+  engine: string;
+  voice: NaraVoiceOption;
+  audioBase64?: string;
+  durationSeconds?: number;
+  message: string;
+}> {
+  const res = await fetch(resolveApiUrl('/api/tts/test'), {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({voiceId}),
+  });
+  return (await res.json()) as {
+    ok: boolean;
+    engine: string;
+    voice: NaraVoiceOption;
+    audioBase64?: string;
+    durationSeconds?: number;
+    message: string;
+  };
+}
