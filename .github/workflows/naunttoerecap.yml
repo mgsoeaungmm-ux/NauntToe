@@ -101,13 +101,24 @@ jobs:
           fi
           ls -lh "$APK"
 
-      # 14. Build Signed Release APK (only when CI signing secrets are configured)
+      # 14. Check whether CI signing secrets are configured
+      - name: Check Release Signing Configuration
+        id: check-signing-secrets
+        env:
+          KEYSTORE_B64: ${{ secrets.NT_RECAP_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.NT_RECAP_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.NT_RECAP_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.NT_RECAP_KEY_PASSWORD }}
+        run: |
+          if [[ -n "$KEYSTORE_B64" && -n "$KEYSTORE_PASS" && -n "$KEY_ALIAS" && -n "$KEY_PASS" ]]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 15. Build Signed Release APK (only when CI signing secrets are configured)
       - name: Build Signed Release Android APK
-        if: >-
-          ${{ secrets.NT_RECAP_KEYSTORE_BASE64 != '' &&
-              secrets.NT_RECAP_KEYSTORE_PASSWORD != '' &&
-              secrets.NT_RECAP_KEY_ALIAS != '' &&
-              secrets.NT_RECAP_KEY_PASSWORD != '' }}
+        if: steps.check-signing-secrets.outputs.configured == 'true'
         working-directory: android
         env:
           KEYSTORE_B64: ${{ secrets.NT_RECAP_KEYSTORE_BASE64 }}
@@ -124,7 +135,7 @@ jobs:
             --stacktrace
           rm -f "${RUNNER_TEMP}/nt-recap-release.jks"
 
-      # 15. Upload Debug APK
+      # 16. Upload Debug APK
       - name: Upload NT Recap Debug APK
         uses: actions/upload-artifact@v4
         with:
@@ -133,13 +144,9 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # 16. Upload Signed Release APK (when built)
+      # 17. Upload Signed Release APK (when built)
       - name: Upload NT Recap Release APK
-        if: >-
-          ${{ secrets.NT_RECAP_KEYSTORE_BASE64 != '' &&
-              secrets.NT_RECAP_KEYSTORE_PASSWORD != '' &&
-              secrets.NT_RECAP_KEY_ALIAS != '' &&
-              secrets.NT_RECAP_KEY_PASSWORD != '' }}
+        if: steps.check-signing-secrets.outputs.configured == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: NT-Recap-Android-Release-APK
