@@ -4,7 +4,9 @@ import {
   ArrowRight,
   CheckCircle2,
   Film,
+  Loader2,
   Mic,
+  RefreshCw,
   Settings,
   Volume2,
   XCircle,
@@ -12,11 +14,16 @@ import {
 import {StudioStepBar} from '../components/StudioStepBar';
 import {
   fetchSettingsStatus,
+  regenerateVoiceoverApi,
   resolveApiUrl,
   testNaraVoice,
   testProviderConnection,
   updateProjectApi,
 } from '../lib/api';
+import {
+  formatTimestampPrecise,
+  isProjectActiveProcessing,
+} from '../lib/format';
 import type {
   NaraVoiceOption,
   RecapProject,
@@ -47,6 +54,7 @@ export function VoiceoverStudioPage({
   onNavigate,
 }: VoiceoverStudioPageProps) {
   const [savingPref, setSavingPref] = useState(false);
+  const [regenerating, setRegenerating] = useState(false);
   const [testingConn, setTestingConn] = useState(false);
   const [connResult, setConnResult] = useState<{
     ok: boolean;
@@ -134,7 +142,31 @@ export function VoiceoverStudioPage({
     }
   }
 
+  async function handleRegenerateProjectVoiceover() {
+    if (!project || project.segments.length === 0) return;
+    setRegenerating(true);
+    setVoiceResult(null);
+    try {
+      const {project: updated} = await regenerateVoiceoverApi(project.id, settings);
+      onProjectUpdated(updated);
+      setVoiceResult({
+        ok: true,
+        message:
+          'ရွေးချယ်ထားသော အသံနှင့် အမြန်နှုန်းဖြင့် Voiceover နှင့် စာတန်းထိုးများ အသစ်ထုတ်လုပ်နေပါပြီ။',
+      });
+    } catch (err) {
+      setVoiceResult({
+        ok: false,
+        message:
+          err instanceof Error ? err.message : 'Voiceover ပြန်ထုတ်၍မရပါ။',
+      });
+    } finally {
+      setRegenerating(false);
+    }
+  }
+
   const naraConnected = settingsStatus?.naraMiniV1.connectionState === 'CONNECTED';
+  const isRunning = isProjectActiveProcessing(project?.status);
 
   return (
     <div className="space-y-6">
@@ -146,7 +178,7 @@ export function VoiceoverStudioPage({
             အသံသွင်းခန်း (Nara Mini V1)
           </h1>
           <p className="text-xs md:text-sm text-slate-500">
-            {settingsStatus?.naraMiniV1.modelId ?? 'YeeNyunn/nara-mini-v1'} မြန်မာအသံ ရွေးချယ်မှုနှင့် ချိတ်ဆက်မှု အခြေအနေ။
+            {settingsStatus?.naraMiniV1.modelId ?? 'YeeNyunn/nara-mini-v1'} မြန်မာအသံ ရွေးချယ်မှုနှင့် Timeline အသံချိန်ကိုက်မှု။
           </p>
         </div>
 
@@ -161,8 +193,8 @@ export function VoiceoverStudioPage({
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left: Voice Options + Speed */}
-        <section className="lg:col-span-7 rounded-2xl bg-white border border-slate-200 p-5 md:p-6 space-y-5">
+        {/* Left: Voice Options + Speed + Sample Test */}
+        <section className="lg:col-span-6 rounded-2xl bg-white border border-slate-200 p-5 md:p-6 space-y-5">
           <div className="flex items-center justify-between gap-3">
             <h2 className="text-base font-semibold text-slate-900">
               Nara Mini V1 အသံရွေးချယ်မှု
@@ -231,20 +263,35 @@ export function VoiceoverStudioPage({
             />
           </div>
 
-          {/* Sample Voice Test */}
           <div className="pt-2 border-t border-slate-100 space-y-3">
             <div className="flex flex-wrap items-center gap-2.5">
               <button
                 type="button"
                 disabled={testingVoice}
                 onClick={() => void handleTestVoice()}
-                className="min-h-[44px] px-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs md:text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-50"
+                className="min-h-[44px] px-4 rounded-xl bg-white hover:bg-sky-50 border border-slate-200 text-slate-800 text-xs md:text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-50"
               >
-                <Volume2 className="w-4 h-4" aria-hidden="true" />
+                <Volume2 className="w-4 h-4 text-sky-600" aria-hidden="true" />
                 <span>
-                  {testingVoice ? 'အသံ ထုတ်လုပ်နေသည်...' : 'ရွေးထားသော အသံ စမ်းသပ်မည်'}
+                  {testingVoice ? 'အသံ ထုတ်လုပ်နေသည်...' : 'နမူနာအသံ စမ်းသပ်မည်'}
                 </span>
               </button>
+
+              {project && project.segments.length > 0 && (
+                <button
+                  type="button"
+                  disabled={regenerating || isRunning}
+                  onClick={() => void handleRegenerateProjectVoiceover()}
+                  className="min-h-[44px] px-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs md:text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-50"
+                >
+                  {regenerating || isRunning ? (
+                    <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <RefreshCw className="w-4 h-4" aria-hidden="true" />
+                  )}
+                  <span>ပရောဂျက် Voiceover အသစ်ထုတ်မည်</span>
+                </button>
+              )}
             </div>
 
             {voiceResult && (
@@ -271,8 +318,8 @@ export function VoiceoverStudioPage({
           </div>
         </section>
 
-        {/* Right: Honest Connection State + Project Voiceover Output */}
-        <div className="lg:col-span-5 space-y-5">
+        {/* Right: Connection Status + Synced Timeline Audio */}
+        <div className="lg:col-span-6 space-y-5">
           <section className="rounded-2xl bg-white border border-slate-200 p-5 space-y-4">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-2.5">
@@ -333,9 +380,9 @@ export function VoiceoverStudioPage({
             )}
           </section>
 
-          <section className="rounded-2xl bg-white border border-slate-200 p-5 space-y-3">
+          <section className="rounded-2xl bg-white border border-slate-200 p-5 space-y-4">
             <h2 className="text-sm md:text-base font-semibold text-slate-900">
-              ပရောဂျက် အသံဖိုင် ရလဒ်
+              ပရောဂျက် Voiceover Timeline ရလဒ်
             </h2>
             {!project ? (
               <div className="text-xs text-slate-500 flex items-center gap-2">
@@ -343,19 +390,56 @@ export function VoiceoverStudioPage({
                 <span>ပရောဂျက် မရွေးချယ်ရသေးပါ။</span>
               </div>
             ) : project.combinedVoiceoverUrl ? (
-              <div className="space-y-2">
-                <p className="text-xs text-sky-800 font-medium">
-                  Nara Mini V1 အသံဖိုင် ထုတ်လုပ်ပြီးပါပြီ။
-                </p>
-                <audio
-                  controls
-                  src={resolveApiUrl(project.combinedVoiceoverUrl)}
-                  className="w-full h-10"
-                />
+              <div className="space-y-4">
+                <div className="rounded-xl bg-sky-50/70 border border-sky-100 p-3.5 space-y-2">
+                  <p className="text-xs text-sky-900 font-semibold">
+                    ပေါင်းစည်းချိန်ကိုက်ပြီးသား Voiceover Track (WAV)
+                  </p>
+                  <audio
+                    controls
+                    src={resolveApiUrl(project.combinedVoiceoverUrl)}
+                    className="w-full h-10"
+                  />
+                </div>
+
+                {/* Per-segment Voiceover inspection with measured durations */}
+                <div className="space-y-2.5 max-h-80 overflow-y-auto pr-1">
+                  {project.segments.map((seg) => (
+                    <div
+                      key={seg.id}
+                      className="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-2"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-semibold text-slate-900">
+                          အပိုင်း {seg.index + 1} · {seg.audioDurationSeconds.toFixed(2)}s
+                        </span>
+                        <span className="font-mono text-slate-500">
+                          {formatTimestampPrecise(seg.timelineStartSeconds)} →{' '}
+                          {formatTimestampPrecise(seg.timelineEndSeconds)}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-700 leading-relaxed">
+                        {seg.burmeseText}
+                      </p>
+                      {seg.timingNote && (
+                        <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1">
+                          {seg.timingNote}
+                        </p>
+                      )}
+                      {seg.audioUrl && (
+                        <audio
+                          controls
+                          src={resolveApiUrl(seg.audioUrl)}
+                          className="w-full h-8"
+                        />
+                      )}
+                    </div>
+                  ))}
+                </div>
               </div>
             ) : (
               <p className="text-xs text-slate-500 leading-relaxed">
-                {project.title} အတွက် Voiceover အသံဖိုင် မထုတ်လုပ်ရသေးပါ။ Part 2 တွင် မြန်မာ Recap စာသားမှ Nara Mini V1 အသံဖိုင်အစစ်ကို ထုတ်လုပ်ပေးပါမည်။
+                {project.title} အတွက် Voiceover အသံဖိုင် မထုတ်လုပ်ရသေးပါ။ ဇာတ်လမ်းစိစစ်မှု စာမျက်နှာတွင် Part 2 လုပ်ငန်းစဉ်ကို စတင်ပါ။
               </p>
             )}
           </section>

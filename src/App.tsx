@@ -2,10 +2,11 @@ import {useCallback, useEffect, useState} from 'react';
 import {AppShell} from './components/AppShell';
 import {
   deleteProjectApi,
+  fetchProjectById,
   fetchProjects,
   fetchSettingsStatus,
 } from './lib/api';
-import {DEFAULT_STUDIO_SETTINGS} from './lib/format';
+import {DEFAULT_STUDIO_SETTINGS, isProjectActiveProcessing} from './lib/format';
 import {DashboardPage} from './pages/DashboardPage';
 import {MovieAnalysisPage} from './pages/MovieAnalysisPage';
 import {ProjectHistoryPage} from './pages/ProjectHistoryPage';
@@ -97,6 +98,30 @@ export default function App() {
   const activeProject =
     projects.find((project) => project.id === activeProjectId) ?? null;
 
+  const activeStatus = activeProject?.status;
+  useEffect(() => {
+    if (!activeProjectId || !isProjectActiveProcessing(activeStatus)) {
+      return;
+    }
+    let cancelled = false;
+    const interval = window.setInterval(async () => {
+      try {
+        const fresh = await fetchProjectById(activeProjectId);
+        if (cancelled) return;
+        setProjects((prev) =>
+          prev.map((p) => (p.id === fresh.id ? fresh : p)),
+        );
+      } catch {
+        // Retry silently on next interval tick
+      }
+    }, 1200);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [activeProjectId, activeStatus]);
+
   const voices = settingsStatus?.voices?.length
     ? settingsStatus.voices
     : FALLBACK_VOICES;
@@ -185,7 +210,9 @@ export default function App() {
       {activeScreen === 'analysis' && (
         <MovieAnalysisPage
           project={activeProject}
+          settings={studioSettings}
           settingsStatus={settingsStatus}
+          onProjectUpdated={handleProjectSaved}
           onNavigate={handleNavigate}
         />
       )}

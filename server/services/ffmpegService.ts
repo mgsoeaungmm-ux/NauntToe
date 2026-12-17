@@ -8,8 +8,8 @@ import type {
   SubtitleFontSize,
 } from '../types.ts';
 import {
-  ZAWGYI_FONT_DIR,
-  assertZawgyiFontAvailable,
+  NOTO_MYANMAR_FONT_DIR,
+  assertNotoMyanmarFontAvailable,
   writeAssSubtitlesFile,
 } from './subtitleService.ts';
 
@@ -213,6 +213,7 @@ export async function generateVideoThumbnail(
 export async function extractAudioForTranscription(
   videoPath: string,
   outputAudioPath: string,
+  onProgress?: (percent: number, detail: string) => void,
 ): Promise<string> {
   const audioExists = await hasAudioStream(videoPath);
   if (!audioExists) {
@@ -221,28 +222,88 @@ export async function extractAudioForTranscription(
     );
   }
 
-  await execFileAsync(
-    'ffmpeg',
-    [
-      '-y',
-      '-i',
-      videoPath,
-      '-vn',
-      '-ac',
-      '1',
-      '-ar',
-      '16000',
-      '-c:a',
-      'pcm_s16le',
-      outputAudioPath,
-    ],
-    {timeout: 120000},
-  );
+  fs.mkdirSync(path.dirname(outputAudioPath), {recursive: true});
+  const totalSeconds = Math.max(0.5, await probeMediaDuration(videoPath));
+  onProgress?.(0, 'FFmpeg ဖြင့် 16kHz မိုနို အသံဖိုင် ခွဲထုတ်နေသည် (0%)...');
+
+  const args = [
+    '-y',
+    '-i',
+    videoPath,
+    '-vn',
+    '-ac',
+    '1',
+    '-ar',
+    '16000',
+    '-c:a',
+    'pcm_s16le',
+    '-progress',
+    'pipe:1',
+    '-nostats',
+    outputAudioPath,
+  ];
+
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn('ffmpeg', args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdoutBuf = '';
+    let stderrTail = '';
+    let lastReportAt = 0;
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdoutBuf += chunk.toString('utf8');
+      const lines = stdoutBuf.split('\n');
+      stdoutBuf = lines.pop() ?? '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith('out_time_us=') || trimmed.startsWith('out_time_ms=')) {
+          const val = Number.parseInt(trimmed.split('=')[1] ?? '0', 10);
+          if (Number.isFinite(val) && val > 0) {
+            const elapsedSec = val / 1_000_000;
+            const now = Date.now();
+            if (now - lastReportAt >= 400) {
+              lastReportAt = now;
+              const pct = Math.min(99, Math.max(1, Math.round((elapsedSec / totalSeconds) * 100)));
+              onProgress?.(
+                pct,
+                `FFmpeg ဖြင့် 16kHz မိုနို အသံဖိုင် ခွဲထုတ်နေသည် (${pct}%)...`,
+              );
+            }
+          }
+        }
+      }
+    });
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-2000);
+    });
+
+    child.on('error', (err) => {
+      reject(new Error(`FFmpeg ဖွင့်လှစ်၍မရပါ: ${err.message}`));
+    });
+
+    child.on('close', (code) => {
+      if (code !== 0) {
+        const detail = stderrTail.split('\n').map((l) => l.trim()).filter(Boolean).slice(-3).join(' | ');
+        reject(
+          new Error(
+            detail
+              ? `FFmpeg အသံဖိုင် ခွဲထုတ်မှု မအောင်မြင်ပါ (${code}): ${detail}`
+              : `FFmpeg အသံဖိုင် ခွဲထုတ်မှု မအောင်မြင်ပါ (exit code ${code})။`,
+          ),
+        );
+        return;
+      }
+      resolve();
+    });
+  });
 
   if (!fs.existsSync(outputAudioPath) || fs.statSync(outputAudioPath).size <= 44) {
     throw new Error('FFmpeg ဖြင့် ဗီဒီယိုမှ အသံဖိုင် ခွဲထုတ်ရာတွင် မအောင်မြင်ပါ။');
   }
 
+  onProgress?.(100, '16kHz မိုနို WAV အသံဖိုင် ခွဲထုတ်ခြင်း ပြီးဆုံးပါပြီ (100%)။');
   return outputAudioPath;
 }
 
@@ -523,7 +584,7 @@ export async function renderRecapVideo(params: {
 
   let assPath: string | null = null;
   if (willBurnSubtitles) {
-    assertZawgyiFontAvailable();
+    assertNotoMyanmarFontAvailable();
     assPath = path.join(path.dirname(params.outputPath), 'subtitles.ass');
     writeAssSubtitlesFile({
       segments: params.segments,
@@ -538,7 +599,7 @@ export async function renderRecapVideo(params: {
   params.onStageProgress?.(
     'render_subtitles',
     willBurnSubtitles
-      ? `Zawgyi-One စာတန်းထိုး (${renderWidth}x${renderHeight}) ပြင်ဆင်ပြီးပါပြီ။`
+      ? `Noto Sans Myanmar Unicode စာတန်းထိုး (${renderWidth}x${renderHeight}) ပြင်ဆင်ပြီးပါပြီ။`
       : 'စာတန်းထိုး ပိတ်ထားသောကြောင့် ဗီဒီယိုသီးသန့် ပြင်ဆင်နေပါသည်။',
   );
 
@@ -549,9 +610,9 @@ export async function renderRecapVideo(params: {
   }
   if (willBurnSubtitles && assPath) {
     const escapedAssPath = escapeFfmpegFilterPath(assPath);
-    const escapedFontsDir = escapeFfmpegFilterPath(ZAWGYI_FONT_DIR);
+    const escapedFontsDir = escapeFfmpegFilterPath(NOTO_MYANMAR_FONT_DIR);
     videoFilterSteps.push(
-      `ass=filename='${escapedAssPath}':fontsdir='${escapedFontsDir}':shaping=simple:original_size=${renderWidth}x${renderHeight}`,
+      `ass=filename='${escapedAssPath}':fontsdir='${escapedFontsDir}':shaping=complex:original_size=${renderWidth}x${renderHeight}`,
     );
   }
   const videoChain = `[0:v]${videoFilterSteps.join(',')}[outv]`;

@@ -4,6 +4,7 @@ import type {
   RecapProject,
   SettingsStatusResponse,
   StudioSettings,
+  SubtitleCueItem,
 } from '../types/recap';
 
 const RUNTIME_API_URL_KEY = 'nt_recap_api_base_url';
@@ -126,6 +127,7 @@ export async function updateProjectApi(
     durationSeconds?: number;
     settings?: Partial<StudioSettings>;
     segmentEdits?: Array<{id: string; burmeseText: string}>;
+    subtitleCues?: Array<Partial<SubtitleCueItem> & {startSeconds: number; endSeconds: number; text: string}>;
   },
 ): Promise<RecapProject> {
   const res = await fetch(resolveApiUrl(`/api/projects/${encodeURIComponent(id)}`), {
@@ -173,6 +175,33 @@ export async function startProjectRecapApi(
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({settings}),
+    },
+  );
+  return parseJson<{project: RecapProject}>(res);
+}
+
+export async function extractProjectAudioApi(
+  id: string,
+): Promise<{project: RecapProject}> {
+  const res = await fetch(
+    resolveApiUrl(`/api/projects/${encodeURIComponent(id)}/extract-audio`),
+    {
+      method: 'POST',
+    },
+  );
+  return parseJson<{project: RecapProject}>(res);
+}
+
+export async function regenerateVoiceoverApi(
+  id: string,
+  settings?: StudioSettings,
+): Promise<{project: RecapProject}> {
+  const res = await fetch(
+    resolveApiUrl(`/api/projects/${encodeURIComponent(id)}/regenerate-voiceover`),
+    {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(settings ? {settings} : {}),
     },
   );
   return parseJson<{project: RecapProject}>(res);

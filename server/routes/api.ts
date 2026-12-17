@@ -12,11 +12,15 @@ import {
 import {getGroqServiceInfo, testGroqConnection} from '../services/groqRecapService.ts';
 import {
   isProjectProcessing,
+  runAudioExtractionOnly,
   runRecapPipelinePart2,
-  runRenderPipelinePart3Only,
+  runVoiceoverAndSubtitlesRegen,
 } from '../services/pipelineService.ts';
 import {runPreparationChecks} from '../services/preparationService.ts';
-import {ALLOWED_SUBTITLE_COLORS} from '../services/subtitleService.ts';
+import {
+  ALLOWED_SUBTITLE_COLORS,
+  writeSubtitlesSrtFromCues,
+} from '../services/subtitleService.ts';
 import {
   getTranscriptionServiceInfo,
   testAssemblyAiConnection,
@@ -49,7 +53,10 @@ import {
 import type {
   StudioSettings,
   SubtitleColor,
+  SubtitleCueItem,
   SubtitleFontSize,
+  SubtitleOutline,
+  SubtitlePosition,
 } from '../types.ts';
 import {logger} from '../utils/logger.ts';
 
@@ -128,6 +135,20 @@ function sanitizeSettings(
     ? (raw?.subtitleColor as SubtitleColor)
     : '#FFFFFF';
 
+  const subtitleOutline: SubtitleOutline =
+    raw?.subtitleOutline === 'thin' ||
+    raw?.subtitleOutline === 'medium' ||
+    raw?.subtitleOutline === 'thick'
+      ? raw.subtitleOutline
+      : 'medium';
+
+  const subtitlePosition: SubtitlePosition =
+    raw?.subtitlePosition === 'bottom' ||
+    raw?.subtitlePosition === 'middle' ||
+    raw?.subtitlePosition === 'top'
+      ? raw.subtitlePosition
+      : 'bottom';
+
   return {
     language: 'my',
     ttsEngine: 'nara-mini-v1',
@@ -136,6 +157,8 @@ function sanitizeSettings(
     subtitlesEnabled: typeof raw?.subtitlesEnabled === 'boolean' ? raw.subtitlesEnabled : true,
     subtitleFontSize: fontSize,
     subtitleColor,
+    subtitleOutline,
+    subtitlePosition,
   };
 }
 
@@ -148,7 +171,7 @@ export function createApiRouter(): express.Router {
   const router = express.Router();
 
   router.get('/health', (_req: Request, res: Response) => {
-    res.json({ok: true, app: 'NT Recap', phase: 'Part 1'});
+    res.json({ok: true, app: 'NT Recap', phase: 'Part 2'});
   });
 
   router.get('/system/prepare', async (_req: Request, res: Response) => {
@@ -397,6 +420,13 @@ export function createApiRouter(): express.Router {
       durationSeconds?: unknown;
       settings?: Partial<StudioSettings>;
       segmentEdits?: Array<{id: string; burmeseText: string}>;
+      subtitleCues?: Array<{
+        id?: unknown;
+        startSeconds?: unknown;
+        endSeconds?: unknown;
+        text?: unknown;
+        segmentId?: unknown;
+      }>;
     };
 
     const nextTitle =
@@ -429,11 +459,49 @@ export function createApiRouter(): express.Router {
       );
     }
 
+    let nextSubtitles = existing.subtitles;
+    let nextSubtitleFilePath = existing.subtitleFilePath;
+    let nextSubtitleUrl = existing.subtitleUrl;
+
+    if (Array.isArray(body.subtitleCues)) {
+      const rawCues: SubtitleCueItem[] = body.subtitleCues
+        .map((c, idx) => {
+          const text = typeof c?.text === 'string' ? c.text.trim() : '';
+          const startNum = Number(c?.startSeconds);
+          const endNum = Number(c?.endSeconds);
+          const startSeconds = Number.isFinite(startNum) ? Math.max(0, startNum) : 0;
+          const endSeconds = Number.isFinite(endNum)
+            ? Math.max(startSeconds + 0.2, endNum)
+            : startSeconds + 1.5;
+          return {
+            id:
+              typeof c?.id === 'string' && c.id.trim()
+                ? c.id.trim()
+                : crypto.randomUUID(),
+            index: idx,
+            startSeconds,
+            endSeconds,
+            text,
+            segmentId: typeof c?.segmentId === 'string' ? c.segmentId : null,
+          };
+        })
+        .filter((c) => c.text.length > 0);
+
+      const subtitlePath = path.join(getProjectArtifactDir(id), 'subtitles.srt');
+      const srtResult = writeSubtitlesSrtFromCues(rawCues, subtitlePath);
+      nextSubtitles = srtResult.cues;
+      nextSubtitleFilePath = srtResult.outputSrtPath;
+      nextSubtitleUrl = `/api/projects/${id}/subtitles`;
+    }
+
     const updated = updateProject(id, {
       title: nextTitle,
       durationSeconds: nextDuration,
       settings: nextSettings,
       segments: nextSegments,
+      subtitles: nextSubtitles,
+      subtitleFilePath: nextSubtitleFilePath,
+      subtitleUrl: nextSubtitleUrl,
     });
 
     res.json({project: updated});
@@ -575,7 +643,7 @@ export function createApiRouter(): express.Router {
     const updated = updateProject(id, {
       settings: nextSettings,
       status: 'queued',
-      statusNote: 'အနှစ်ချုပ်နှင့် MP4 ဖန်တီးမှု လုပ်ငန်းစဉ် စတင်နေသည်...',
+      statusNote: 'Part 2 AI စိစစ်မှုနှင့် Voiceover လုပ်ငန်းစဉ် စတင်နေသည်...',
       errorMessage: null,
     });
 
@@ -586,7 +654,7 @@ export function createApiRouter(): express.Router {
     });
   });
 
-  router.post('/projects/:id/render', (req: Request, res: Response) => {
+  router.post('/projects/:id/extract-audio', (req: Request, res: Response) => {
     const id = String(req.params.id);
     const existing = getProjectById(id);
     if (!existing) {
@@ -599,13 +667,32 @@ export function createApiRouter(): express.Router {
       return;
     }
 
-    const voiceoverPath = resolveSafeProjectArtifactPath(
-      id,
-      existing.combinedVoiceoverPath,
-    );
-    if (!voiceoverPath || !fs.existsSync(voiceoverPath)) {
+    const updated = updateProject(id, {
+      status: 'extracting_audio',
+      statusNote: 'FFmpeg ဖြင့် အသံဖိုင် ခွဲထုတ်ရန် ပြင်ဆင်နေသည်...',
+      errorMessage: null,
+    });
+
+    void runAudioExtractionOnly(id);
+    res.json({project: updated});
+  });
+
+  router.post('/projects/:id/regenerate-voiceover', (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const existing = getProjectById(id);
+    if (!existing) {
+      res.status(404).json({error: 'ပရောဂျက်ကို ရှာမတွေ့ပါ။'});
+      return;
+    }
+
+    if (isProjectProcessing(id)) {
+      res.json({project: existing});
+      return;
+    }
+
+    if (existing.segments.length === 0) {
       res.status(400).json({
-        error: 'အသံဖိုင် အဆင်သင့်မဖြစ်သေးပါ။ ဦးစွာ အနှစ်ချုပ် စတင်ပြုလုပ်မည် ကို နှိပ်ပါ။',
+        error: 'Recap Script အပိုင်းများ မရှိသေးပါ။ ဦးစွာ Part 2 လုပ်ငန်းစဉ်ကို စတင်ပါ။',
       });
       return;
     }
@@ -617,14 +704,28 @@ export function createApiRouter(): express.Router {
 
     const updated = updateProject(id, {
       settings: nextSettings,
-      status: 'rendering',
-      statusNote: 'နောက်ဆုံး MP4 ဖန်တီးရန် ပြင်ဆင်နေသည်...',
+      status: 'synthesizing',
+      statusNote: 'Nara Mini v1 ဖြင့် Voiceover နှင့် စာတန်းထိုးများ အသစ်ပြန်ထုတ်နေသည်...',
       errorMessage: null,
     });
 
-    void runRenderPipelinePart3Only(id);
-
+    void runVoiceoverAndSubtitlesRegen(id);
     res.json({project: updated});
+  });
+
+  router.post('/projects/:id/render', (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const existing = getProjectById(id);
+    if (!existing) {
+      res.status(404).json({error: 'ပရောဂျက်ကို ရှာမတွေ့ပါ။'});
+      return;
+    }
+
+    // Strict Part 2 scope: do not execute Part 3 FFmpeg final render in Part 2
+    res.status(400).json({
+      error:
+        'Part 3 (Final MP4 Render) ကို ဤအဆင့်တွင် မစတင်သေးပါ။ Part 2 ပြီးစီးမှုကိုသာ စစ်ဆေးပါ။',
+    });
   });
 
   router.get('/projects/:id/final-video', (req: Request, res: Response) => {

@@ -5,6 +5,7 @@ import type {
   PipelineStageState,
   RecapProject,
   StudioSettings,
+  SubtitleCueItem,
 } from '../types.ts';
 
 export const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -18,31 +19,31 @@ export function createPart3PendingStages(): PipelineStageState[] {
       id: 'prepare_video',
       label: 'ဗီဒီယို ပြင်ဆင်ခြင်း',
       status: 'pending',
-      detail: 'မူရင်းဗီဒီယို အရွယ်အစား၊ မျက်နှာပြင်အချိုးနှင့် သိုလှောင်မှု စစ်ဆေးရန် စောင့်ဆိုင်းနေသည်...',
+      detail: 'Part 3 တွင် မူရင်းဗီဒီယို အရွယ်အစားနှင့် မျက်နှာပြင်အချိုး စစ်ဆေးရန်...',
     },
     {
       id: 'sync_voiceover',
       label: 'အသံဖိုင် ချိန်ကိုက်ခြင်း',
       status: 'pending',
-      detail: 'မူရင်းအသံကို ပိတ်ပြီး Nara Mini v1 မြန်မာအသံ ချိန်ကိုက်ရန် စောင့်ဆိုင်းနေသည်...',
+      detail: 'Part 3 တွင် မူရင်းအသံကို ပိတ်ပြီး Nara Mini v1 မြန်မာအသံ ချိန်ကိုက်ရန်...',
     },
     {
       id: 'render_subtitles',
       label: 'စာတန်းထိုး ထည့်သွင်းခြင်း',
       status: 'pending',
-      detail: 'Zawgyi-One စာတန်းထိုးလမ်းကြောင်း ပြင်ဆင်ရန် စောင့်ဆိုင်းနေသည်...',
+      detail: 'Part 3 တွင် Noto Sans Myanmar Unicode စာတန်းထိုး ထည့်သွင်းရန်...',
     },
     {
       id: 'encode_mp4',
       label: 'MP4 ဗီဒီယို ဖန်တီးခြင်း',
       status: 'pending',
-      detail: 'FFmpeg ဖြင့် H.264 / AAC MP4 ဖန်တီးရန် စောင့်ဆိုင်းနေသည်...',
+      detail: 'Part 3 တွင် FFmpeg ဖြင့် H.264 / AAC MP4 ဖန်တီးရန်...',
     },
     {
       id: 'validate_mp4',
       label: 'နောက်ဆုံးဗီဒီယို စစ်ဆေးခြင်း',
       status: 'pending',
-      detail: 'FFprobe ဖြင့် အရည်အသွေးနှင့် ကြာချိန် စစ်ဆေးရန် စောင့်ဆိုင်းနေသည်...',
+      detail: 'Part 3 တွင် FFprobe ဖြင့် အရည်အသွေး စစ်ဆေးရန်...',
     },
   ];
 }
@@ -65,19 +66,19 @@ export function createInitialPipelineStages(): PipelineStageState[] {
       id: 'transcribe',
       label: 'စကားပြော စာသားပြောင်းခြင်း',
       status: 'pending',
-      detail: 'AssemblyAI ဖြင့် စကားပြောစာသားပြောင်းရန် စောင့်ဆိုင်းနေသည်...',
+      detail: 'AssemblyAI Universal-2 ဖြင့် စာသားပြောင်းရန် စောင့်ဆိုင်းနေသည်...',
     },
     {
       id: 'understand_story',
-      label: 'ဇာတ်ကောင်စကားပြော စိစစ်ခြင်း',
+      label: 'ဇာတ်လမ်း စိစစ်ခြင်း',
       status: 'pending',
-      detail: 'Groq ဖြင့် ဇာတ်ကောင်စကားပြောနှင့် အချိန်ကိုက် စိစစ်ရန် စောင့်ဆိုင်းနေသည်...',
+      detail: 'Groq ဖြင့် ဇာတ်ကောင်၊ Dialogue နှင့် Action Scene များ စိစစ်ရန်...',
     },
     {
       id: 'generate_recap',
-      label: 'မြန်မာစကားပြော ဘာသာပြန်ခြင်း',
+      label: 'မြန်မာ Recap စာသား ဖန်တီးခြင်း',
       status: 'pending',
-      detail: 'သဘာဝကျသော မြန်မာစကားပြောသို့ ဘာသာပြန်ရန် စောင့်ဆိုင်းနေသည်...',
+      detail: 'နေ့စဉ်သုံး မြန်မာစကားပြော Recap Script ရေးသားရန်...',
     },
     {
       id: 'generate_voiceover',
@@ -89,7 +90,7 @@ export function createInitialPipelineStages(): PipelineStageState[] {
       id: 'create_subtitles',
       label: 'စာတန်းထိုး ဖန်တီးခြင်း',
       status: 'pending',
-      detail: 'တိုင်းတာပြီး အချိန်ကိုက် မြန်မာ SRT စာတန်းထိုး ဖန်တီးရန် စောင့်ဆိုင်းနေသည်...',
+      detail: 'Noto Sans Myanmar Unicode စာတန်းထိုး ဖန်တီးရန်...',
     },
     ...createPart3PendingStages(),
   ];
@@ -158,6 +159,17 @@ function normalizeProject(raw: Partial<RecapProject>): RecapProject {
     normalizedStages = createInitialPipelineStages();
   }
 
+  const subtitles: SubtitleCueItem[] = Array.isArray(raw.subtitles)
+    ? raw.subtitles.map((cue, idx) => ({
+        id: typeof cue?.id === 'string' && cue.id ? cue.id : crypto.randomUUID(),
+        index: typeof cue?.index === 'number' ? cue.index : idx,
+        startSeconds: Number(cue?.startSeconds ?? 0),
+        endSeconds: Number(cue?.endSeconds ?? 0),
+        text: String(cue?.text ?? ''),
+        segmentId: cue?.segmentId ?? null,
+      }))
+    : [];
+
   return {
     ...(raw as RecapProject),
     width: typeof raw.width === 'number' ? raw.width : null,
@@ -177,20 +189,28 @@ function normalizeProject(raw: Partial<RecapProject>): RecapProject {
     extractedAudioPath: raw.extractedAudioPath ?? null,
     transcript: raw.transcript ?? null,
     storySummary: raw.storySummary ?? null,
+    storyAnalysis: raw.storyAnalysis ?? null,
     segments: Array.isArray(raw.segments)
       ? raw.segments.map((seg) => ({
           ...seg,
+          sceneType: seg.sceneType ?? (seg.isNonDialogueScene ? 'action' : 'dialogue'),
           originalDurationSeconds:
             typeof seg.originalDurationSeconds === 'number'
               ? seg.originalDurationSeconds
               : Math.round(Math.max(0, seg.sourceEndSeconds - seg.sourceStartSeconds) * 1000) / 1000,
         }))
       : [],
+    subtitles,
     subtitleFilePath: raw.subtitleFilePath ?? null,
     subtitleUrl: raw.subtitleUrl ?? null,
     combinedVoiceoverPath: raw.combinedVoiceoverPath ?? null,
     combinedVoiceoverUrl: raw.combinedVoiceoverUrl ?? null,
     pipelineStages: normalizedStages,
+    settings: {
+      ...(raw.settings as StudioSettings),
+      subtitleOutline: raw.settings?.subtitleOutline ?? 'medium',
+      subtitlePosition: raw.settings?.subtitlePosition ?? 'bottom',
+    },
   };
 }
 
@@ -272,13 +292,19 @@ export function createProject(params: {
     extractedAudioPath: null,
     transcript: null,
     storySummary: null,
+    storyAnalysis: null,
     segments: [],
+    subtitles: [],
     subtitleFilePath: null,
     subtitleUrl: null,
     combinedVoiceoverPath: null,
     combinedVoiceoverUrl: null,
     pipelineStages: createInitialPipelineStages(),
-    settings: params.settings,
+    settings: {
+      ...params.settings,
+      subtitleOutline: params.settings.subtitleOutline ?? 'medium',
+      subtitlePosition: params.settings.subtitlePosition ?? 'bottom',
+    },
   };
   const projects = readProjectsFile();
   projects.unshift(project);
@@ -312,7 +338,9 @@ export function updateProject(
       | 'extractedAudioPath'
       | 'transcript'
       | 'storySummary'
+      | 'storyAnalysis'
       | 'segments'
+      | 'subtitles'
       | 'subtitleFilePath'
       | 'subtitleUrl'
       | 'combinedVoiceoverPath'

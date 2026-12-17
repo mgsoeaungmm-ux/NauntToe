@@ -201,7 +201,7 @@ export async function transcribeAudioWithAssemblyAi(
     throw new Error('AssemblyAI မှ upload_url ပြန်လည်မရရှိပါ။');
   }
 
-  // 2. Request transcription with speaker labels & timestamps
+  // 2. Request transcription with AssemblyAI Universal-2, Language Detection, Speaker Labels & Timestamps
   const createRes = await fetch('https://api.assemblyai.com/v2/transcript', {
     method: 'POST',
     headers: {
@@ -210,6 +210,8 @@ export async function transcribeAudioWithAssemblyAi(
     },
     body: JSON.stringify({
       audio_url: uploadJson.upload_url,
+      speech_models: ['universal-2'],
+      language_detection: true,
       speaker_labels: true,
       punctuate: true,
       format_text: true,
@@ -265,12 +267,14 @@ export async function transcribeAudioWithAssemblyAi(
   }
 
   const words: TranscriptWord[] = Array.isArray(finalData.words)
-    ? finalData.words.map((w) => ({
-        startSeconds: Math.round(w.start) / 1000,
-        endSeconds: Math.round(w.end) / 1000,
-        text: String(w.text ?? '').trim(),
-        speakerId: w.speaker ? String(w.speaker) : null,
-      }))
+    ? finalData.words
+        .map((w) => ({
+          startSeconds: Math.round(w.start) / 1000,
+          endSeconds: Math.round(w.end) / 1000,
+          text: String(w.text ?? '').trim(),
+          speakerId: w.speaker ? String(w.speaker) : null,
+        }))
+        .sort((a, b) => a.startSeconds - b.startSeconds)
     : [];
 
   let utterances: TranscriptUtterance[] = Array.isArray(finalData.utterances)
@@ -313,6 +317,7 @@ export async function transcribeAudioWithAssemblyAi(
             speakerId,
           };
         })
+        .sort((a, b) => a.startSeconds - b.startSeconds)
     : [];
 
   if (utterances.length === 0 && words.length > 0) {

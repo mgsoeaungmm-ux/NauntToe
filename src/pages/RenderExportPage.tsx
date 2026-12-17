@@ -21,6 +21,8 @@ import {
   getPipelineStageLabel,
   getStatusLabel,
   getSubtitleFontSizeLabel,
+  getSubtitleOutlineLabel,
+  getSubtitlePositionLabel,
 } from '../lib/format';
 import type {
   NaraVoiceOption,
@@ -149,7 +151,7 @@ export function RenderExportPage({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl md:text-2xl font-bold text-slate-900">
-            Render &amp; MP4 Export
+            Render &amp; Export အခြေအနေ
           </h1>
           <p className="text-xs md:text-sm text-slate-500">
             {project.title} — {getStatusLabel(project.status)}
@@ -204,14 +206,45 @@ export function RenderExportPage({
             className="w-full max-h-[55dvh] rounded-xl bg-slate-100"
           />
         </section>
+      ) : project.status === 'ready_for_render' ? (
+        <section className="rounded-2xl bg-sky-50/70 border border-sky-200 p-5 space-y-3">
+          <h2 className="text-sm md:text-base font-semibold text-sky-950">
+            Part 2 ပြီးဆုံးပြီး Render အတွက် အဆင်သင့်ဖြစ်ပါပြီ
+          </h2>
+          <p className="text-xs md:text-sm text-sky-900/90 leading-relaxed">
+            AssemblyAI စာသားပြောင်းခြင်း၊ Groq ဇာတ်လမ်းစိစစ်မှုနှင့် မြန်မာ Recap Script၊ Nara Mini V1 Voiceover နှင့် Noto Sans Myanmar Unicode စာတန်းထိုးများ အောင်မြင်စွာ ထုတ်လုပ်ပြီးပါပြီ။
+            နောက်ဆုံး MP4 Render နှင့် Export ကို Part 3 တွင် ဆက်လက်ဆောင်ရွက်ပါမည်။
+          </p>
+          <div className="flex flex-wrap items-center gap-3 pt-1">
+            {project.subtitleUrl && (
+              <a
+                href={resolveApiUrl(`${project.subtitleUrl}?download=1`)}
+                download={`${project.title}.srt`}
+                className="min-h-[40px] px-4 rounded-xl bg-white hover:bg-sky-50 border border-sky-200 text-sky-800 text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>SRT စာတန်းထိုး ဒေါင်းလုဒ်</span>
+              </a>
+            )}
+            {project.combinedVoiceoverUrl && (
+              <a
+                href={resolveApiUrl(project.combinedVoiceoverUrl)}
+                download={`${project.title}_voiceover.wav`}
+                className="min-h-[40px] px-4 rounded-xl bg-white hover:bg-sky-50 border border-sky-200 text-sky-800 text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Voiceover WAV ဒေါင်းလုဒ်</span>
+              </a>
+            )}
+          </div>
+        </section>
       ) : (
         <section className="rounded-2xl bg-sky-50/70 border border-sky-100 p-5 space-y-2">
           <h2 className="text-sm md:text-base font-semibold text-sky-950">
-            Part 1 ပြင်ဆင်မှု အခြေအနေ
+            Part 2 လုပ်ငန်းစဉ် စတင်ရန် အသင့်ဖြစ်နေပါသည်
           </h2>
           <p className="text-xs md:text-sm text-sky-900/90 leading-relaxed">
-            လက်ရှိ Part 1 အဆင့်တွင် ဗီဒီယိုဖိုင်၊ FFmpeg နှင့် API ဆက်တင် ပြင်ဆင်မှုများကို တိကျစွာ စစ်ဆေးသိမ်းဆည်းပေးထားပါသည်။
-            နောက်ဆုံး MP4 Render နှင့် ဒေါင်းလုဒ်အစစ်သည် Part 2 နှင့် Part 3 လုပ်ငန်းစဉ်များ ပြီးဆုံးမှသာ ရရှိနိုင်ပါမည်။
+            ဇာတ်လမ်းစိစစ်မှု စာမျက်နှာတွင် “AI စိစစ်မှုနှင့် Voiceover စတင်မည်” ကို နှိပ်၍ Audio Extraction၊ AssemblyAI၊ Groq၊ Nara Mini V1 နှင့် Unicode စာတန်းထိုးများ ထုတ်လုပ်နိုင်ပါသည်။
           </p>
         </section>
       )}
@@ -227,7 +260,7 @@ export function RenderExportPage({
 
           <section className="rounded-2xl bg-white border border-slate-200 p-5 space-y-3">
             <h2 className="text-sm font-semibold text-slate-900">
-              သိမ်းဆည်းထားသော Render ဆက်တင်များ
+              သိမ်းဆည်းထားသော Studio ဆက်တင်များ
             </h2>
             <dl className="space-y-2 text-xs">
               <div className="flex justify-between gap-4">
@@ -244,7 +277,7 @@ export function RenderExportPage({
                 <dt className="text-slate-500">စာတန်းထိုး</dt>
                 <dd className="text-slate-900">
                   {project.settings.subtitlesEnabled
-                    ? `ဖွင့် (${getSubtitleFontSizeLabel(project.settings.subtitleFontSize)})`
+                    ? `ဖွင့် (${getSubtitleFontSizeLabel(project.settings.subtitleFontSize)} · Outline ${getSubtitleOutlineLabel(project.settings.subtitleOutline)} · ${getSubtitlePositionLabel(project.settings.subtitlePosition)})`
                     : 'ပိတ်ထားသည်'}
                 </dd>
               </div>

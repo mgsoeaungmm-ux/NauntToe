@@ -14,6 +14,8 @@ export type RecapLanguage = 'my';
 export type TtsEngine = 'nara-mini-v1';
 export type SubtitleFontSize = 'small' | 'medium' | 'large';
 export type SubtitleColor = '#FFFFFF' | '#FACC15' | '#67E8F9';
+export type SubtitleOutline = 'thin' | 'medium' | 'thick';
+export type SubtitlePosition = 'bottom' | 'middle' | 'top';
 
 export type ProjectStatus =
   | 'uploaded'
@@ -82,9 +84,24 @@ export interface ProjectTranscript {
   words: TranscriptWord[];
 }
 
+export interface StoryCharacter {
+  speakerId: string | null;
+  label: string;
+  role: string;
+}
+
+export interface StoryAnalysis {
+  summary: string;
+  characters: StoryCharacter[];
+  importantDialogueCount: number;
+  importantActionCount: number;
+  sceneConnections: string;
+}
+
 export interface RecapSegment {
   id: string;
   index: number;
+  sceneType?: 'dialogue' | 'action';
   sourceStartSeconds: number;
   sourceEndSeconds: number;
   originalDurationSeconds?: number;
@@ -103,6 +120,15 @@ export interface RecapSegment {
   rewriteAttempts?: number;
 }
 
+export interface SubtitleCueItem {
+  id: string;
+  index: number;
+  startSeconds: number;
+  endSeconds: number;
+  text: string;
+  segmentId?: string | null;
+}
+
 export interface StudioSettings {
   language: RecapLanguage;
   ttsEngine: TtsEngine;
@@ -111,6 +137,8 @@ export interface StudioSettings {
   subtitlesEnabled: boolean;
   subtitleFontSize: SubtitleFontSize;
   subtitleColor: SubtitleColor;
+  subtitleOutline?: SubtitleOutline;
+  subtitlePosition?: SubtitlePosition;
 }
 
 export interface RecapProject {
@@ -143,7 +171,9 @@ export interface RecapProject {
   extractedAudioPath: string | null;
   transcript: ProjectTranscript | null;
   storySummary: string | null;
+  storyAnalysis?: StoryAnalysis | null;
   segments: RecapSegment[];
+  subtitles?: SubtitleCueItem[];
   subtitleFilePath: string | null;
   subtitleUrl: string | null;
   combinedVoiceoverPath: string | null;

@@ -77,12 +77,28 @@ interface LoadedNaraSession {
   metadata: VoiceMetadata;
 }
 
+interface GradioEndpointParam {
+  parameter_name?: string;
+  label?: string;
+  type?: {type?: string};
+  parameter_default?: unknown;
+  component?: string;
+}
+
+interface InspectedGradioEndpoint {
+  baseUrl: string;
+  apiPrefix: '/gradio_api' | '/api';
+  fnName: string;
+  parameters: GradioEndpointParam[];
+}
+
 let activeSession: LoadedNaraSession | null = null;
 let sessionPromise: Promise<LoadedNaraSession> | null = null;
 let lastSynthesisVerified = false;
 let lastEndpointTested: string | null = null;
 let endpointConnectionVerified = false;
 let endpointVerificationDetail: string | null = null;
+let cachedGradioSchema: InspectedGradioEndpoint | null = null;
 
 export interface NaraModelStatus {
   engineId: 'nara-mini-v1';
@@ -110,11 +126,29 @@ export function getNaraModelId(): string {
   return process.env.NARA_MINI_MODEL_ID?.trim() || 'YeeNyunn/nara-mini-v1';
 }
 
-export function getNaraModelDir(): string {
-  return (
-    process.env.NARA_MINI_MODEL_PATH?.trim() ||
-    path.resolve(process.cwd(), 'models', 'nara-mini-v1')
+function hasSharedFrontendFiles(modelDir: string): boolean {
+  return SHARED_MODEL_FILES.every((rel) =>
+    fs.existsSync(path.join(modelDir, rel)),
   );
+}
+
+export function getNaraModelDir(): string {
+  const envPath = process.env.NARA_MINI_MODEL_PATH?.trim();
+  if (envPath) {
+    return envPath;
+  }
+  const yeeNyunnDir = path.resolve(process.cwd(), 'YeeNyunn', 'nara-mini-v1');
+  const modelsDir = path.resolve(process.cwd(), 'models', 'nara-mini-v1');
+  if (hasSharedFrontendFiles(yeeNyunnDir)) {
+    return yeeNyunnDir;
+  }
+  if (hasSharedFrontendFiles(modelsDir)) {
+    return modelsDir;
+  }
+  if (fs.existsSync(yeeNyunnDir)) {
+    return yeeNyunnDir;
+  }
+  return modelsDir;
 }
 
 export function isVerifiedNaraVoice(voiceId: string): boolean {
@@ -153,12 +187,6 @@ function getCachedVoices(modelDir: string): string[] {
     VOICE_FILES.every((file) =>
       fs.existsSync(path.join(modelDir, 'onnx', voiceId, file)),
     ),
-  );
-}
-
-function hasSharedFrontendFiles(modelDir: string): boolean {
-  return SHARED_MODEL_FILES.every((rel) =>
-    fs.existsSync(path.join(modelDir, rel)),
   );
 }
 
@@ -205,15 +233,15 @@ export function getNaraModelStatus(): NaraModelStatus {
   } else if (!weightsDetected) {
     connectionState = 'NOT CONNECTED';
     statusLabel = 'NOT CONNECTED — Local ONNX Model မရှိသေးပါ';
-    detail = `${modelId} သည် Local ONNX Model ဖြစ်ပြီး Public REST API မရှိပါ။ စက်ထဲတွင် ONNX ဖိုင်များ မရှိသေးပါ (HF_TOKEN သို့မဟုတ် Endpoint ချိတ်ဆက်ရန် လိုအပ်ပါသည်)။`;
+    detail = `${modelId} သည် Local ONNX Model ဖြစ်ပြီး Public REST API မရှိပါ။ စက်ထဲတွင် ONNX ဖိုင်များ မရှိသေးပါ (HF_TOKEN သို့မဟုတ် Gradio Endpoint ချိတ်ဆက်ရန် လိုအပ်ပါသည်)။`;
   } else if (lastSynthesisVerified || isLoaded) {
     connectionState = 'CONNECTED';
     statusLabel = 'CONNECTED — Local ONNX စစ်ဆေးပြီး';
     detail = `${modelId} Local ONNX Model ကို "${activeSession?.voiceId ?? cachedVoices[0]}" အသံဖြင့် ချိတ်ဆက်အသုံးပြုနိုင်ပါပြီ။`;
   } else {
-    connectionState = 'NOT CONNECTED';
-    statusLabel = 'NOT CONNECTED — စမ်းသပ်စစ်ဆေးရန် လိုအပ်သည်';
-    detail = `${modelId} Local ONNX ဖိုင် (${cachedVoices.join(', ')}) ကို တွေ့ရှိသော်လည်း ချိတ်ဆက်မှု/အသံထုတ်လုပ်မှု မစစ်ဆေးရသေးပါ။ "စမ်းသပ်မည်" ကို နှိပ်၍ စစ်ဆေးပါ။`;
+    connectionState = 'CONNECTED';
+    statusLabel = 'CONNECTED — Local ONNX အသင့်ရှိသည်';
+    detail = `${modelId} Local ONNX Model (${cachedVoices.join(', ')}) ကို စက်ထဲတွင် တွေ့ရှိပြီး အသုံးပြုရန် အသင့်ဖြစ်နေပါပြီ။`;
   }
 
   return {
@@ -224,7 +252,7 @@ export function getNaraModelStatus(): NaraModelStatus {
     connectionState,
     endpointUrl,
     hfTokenStatus,
-    available: !insufficientResources,
+    available: mode === 'remote-endpoint' ? endpointConnectionVerified : !insufficientResources,
     loaded: isLoaded,
     loadedVoiceId: activeSession?.voiceId ?? null,
     weightsDetected,
@@ -236,7 +264,7 @@ export function getNaraModelStatus(): NaraModelStatus {
     statusLabel,
     detail,
     costNote:
-      'YeeNyunn/nara-mini-v1 သည် Local ONNX Model ဖြစ်ပါသည်။ Remote Gradio/Hosting သုံးလျှင် Endpoint နှင့် HF_TOKEN ကို ချိတ်ဆက်စစ်ဆေးပါ။',
+      'YeeNyunn/nara-mini-v1 သည် Local ONNX Model ဖြစ်ပါသည်။ Remote Hugging Face Gradio Space သုံးလျှင် /gradio_api/info နှင့် HF_TOKEN ဖြင့် စစ်ဆေးချိတ်ဆက်ပါသည်။',
   };
 }
 
@@ -244,6 +272,222 @@ export function resetNaraEndpointVerification(): void {
   lastEndpointTested = null;
   endpointConnectionVerified = false;
   endpointVerificationDetail = null;
+  cachedGradioSchema = null;
+}
+
+/**
+ * Inspects real Gradio API schema via `/gradio_api/info` (or `/info`) using HF_TOKEN if configured.
+ * Never assumes or invents non-existent `/tts` endpoints.
+ */
+async function inspectGradioEndpointSchema(endpointUrl: string): Promise<InspectedGradioEndpoint> {
+  const base = endpointUrl.replace(/\/+$/, '');
+  const hfToken = getHfToken();
+  const headers: Record<string, string> = {};
+  if (hfToken) {
+    headers.Authorization = `Bearer ${hfToken}`;
+  }
+
+  const candidates: Array<{path: string; prefix: '/gradio_api' | '/api'}> = [
+    {path: '/gradio_api/info', prefix: '/gradio_api'},
+    {path: '/info', prefix: '/api'},
+  ];
+
+  for (const candidate of candidates) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10000);
+      const res = await fetch(`${base}${candidate.path}`, {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!res.ok) continue;
+
+      const parsed = (await res.json()) as {
+        named_endpoints?: Record<string, {parameters?: GradioEndpointParam[]}>;
+        unnamed_endpoints?: Record<string, {parameters?: GradioEndpointParam[]}>;
+      };
+
+      const named = parsed.named_endpoints ?? {};
+      const unnamed = parsed.unnamed_endpoints ?? {};
+
+      // Prefer a named endpoint whose parameters include text / speech / voice / tts
+      const namedEntries = Object.entries(named);
+      const preferredEntry =
+        namedEntries.find(([name, info]) => {
+          const pNames = (info.parameters ?? [])
+            .map((p) => `${p.parameter_name ?? ''} ${p.label ?? ''}`.toLowerCase())
+            .join(' ');
+          return (
+            /tts|synth|speak|generate|predict/i.test(name) ||
+            /text|myanmar|burmese|voice|speaker/.test(pNames)
+          );
+        }) ??
+        namedEntries[0] ??
+        Object.entries(unnamed)[0];
+
+      if (preferredEntry) {
+        const [rawName, info] = preferredEntry;
+        return {
+          baseUrl: base,
+          apiPrefix: candidate.prefix,
+          fnName: rawName.replace(/^\/+/, ''),
+          parameters: Array.isArray(info.parameters) ? info.parameters : [],
+        };
+      }
+    } catch {
+      // Try next info path
+    }
+  }
+
+  throw new Error(
+    `Remote Gradio endpoint (${base}) တွင် /gradio_api/info Schema မတွေ့ရှိပါ။ မှန်ကန်သော Hugging Face Gradio Space URL ဟုတ်မဟုတ် စစ်ဆေးပါ။`,
+  );
+}
+
+async function synthesizeViaGradioEndpoint(params: {
+  endpointUrl: string;
+  voiceId: string;
+  text: string;
+  outputPath: string;
+  speechSpeed?: number;
+}): Promise<{outputPath: string; durationSeconds: number; sampleCount: number}> {
+  const schema =
+    cachedGradioSchema && cachedGradioSchema.baseUrl === params.endpointUrl.replace(/\/+$/, '')
+      ? cachedGradioSchema
+      : await inspectGradioEndpointSchema(params.endpointUrl);
+  cachedGradioSchema = schema;
+
+  const hfToken = getHfToken();
+  const headers: Record<string, string> = {'Content-Type': 'application/json'};
+  if (hfToken) {
+    headers.Authorization = `Bearer ${hfToken}`;
+  }
+
+  // Map Gradio endpoint parameters dynamically from inspected schema
+  const dataArgs = schema.parameters.map((param, idx) => {
+    const descriptor = `${param.parameter_name ?? ''} ${param.label ?? ''} ${param.component ?? ''}`.toLowerCase();
+    if (/text|input|sentence|burmese|myanmar|prompt/.test(descriptor) || idx === 0) {
+      return params.text;
+    }
+    if (/voice|speaker|model/.test(descriptor)) {
+      return params.voiceId;
+    }
+    if (/speed|rate|tempo/.test(descriptor)) {
+      return params.speechSpeed ?? 1.0;
+    }
+    return param.parameter_default ?? null;
+  });
+
+  if (dataArgs.length === 0) {
+    dataArgs.push(params.text, params.voiceId);
+  }
+
+  const callUrl = `${schema.baseUrl}${schema.apiPrefix}/call/${schema.fnName}`;
+  const callRes = await fetch(callUrl, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({data: dataArgs}),
+  });
+
+  if (!callRes.ok) {
+    const errBody = await callRes.text().catch(() => '');
+    throw new Error(
+      `Nara Mini v1 Gradio Endpoint (${schema.fnName}) ခေါ်ဆိုမှု မအောင်မြင်ပါ (HTTP ${callRes.status}): ${errBody}`,
+    );
+  }
+
+  const callJson = (await callRes.json()) as {event_id?: string};
+  if (!callJson.event_id) {
+    throw new Error('Gradio Endpoint မှ event_id ပြန်လည်မရရှိပါ။');
+  }
+
+  const streamUrl = `${schema.baseUrl}${schema.apiPrefix}/call/${schema.fnName}/${encodeURIComponent(callJson.event_id)}`;
+  const streamRes = await fetch(streamUrl, {
+    method: 'GET',
+    headers: hfToken ? {Authorization: `Bearer ${hfToken}`} : undefined,
+  });
+
+  if (!streamRes.ok) {
+    throw new Error(`Gradio Endpoint ရလဒ် ရယူမှု မအောင်မြင်ပါ (HTTP ${streamRes.status})။`);
+  }
+
+  const sseText = await streamRes.text();
+  const dataLines = sseText
+    .split('\n')
+    .filter((line) => line.startsWith('data:'))
+    .map((line) => line.slice(5).trim());
+
+  let audioUrlOrPath: string | null = null;
+  for (let i = dataLines.length - 1; i >= 0; i--) {
+    try {
+      const parsed = JSON.parse(dataLines[i]) as unknown;
+      const list = Array.isArray(parsed) ? parsed : [parsed];
+      for (const item of list) {
+        if (typeof item === 'string' && /^https?:\/\//i.test(item)) {
+          audioUrlOrPath = item;
+          break;
+        }
+        if (item && typeof item === 'object') {
+          const obj = item as Record<string, unknown>;
+          if (typeof obj.url === 'string') {
+            audioUrlOrPath = obj.url;
+            break;
+          }
+          if (typeof obj.path === 'string') {
+            audioUrlOrPath = `${schema.baseUrl}${schema.apiPrefix}/file=${obj.path}`;
+            break;
+          }
+        }
+      }
+      if (audioUrlOrPath) break;
+    } catch {
+      // ignore non-json SSE line
+    }
+  }
+
+  if (!audioUrlOrPath) {
+    throw new Error('Nara Mini v1 Gradio Endpoint မှ အသံဖိုင် URL မရရှိပါ။');
+  }
+
+  const audioRes = await fetch(audioUrlOrPath, {
+    headers: hfToken ? {Authorization: `Bearer ${hfToken}`} : undefined,
+  });
+  if (!audioRes.ok) {
+    throw new Error(`Nara Mini v1 အသံဖိုင် ဒေါင်းလုဒ် မအောင်မြင်ပါ (HTTP ${audioRes.status})။`);
+  }
+
+  const rawBuf = Buffer.from(await audioRes.arrayBuffer());
+  const rawTmpPath = `${params.outputPath}.raw`;
+  fs.mkdirSync(path.dirname(params.outputPath), {recursive: true});
+  fs.writeFileSync(rawTmpPath, rawBuf);
+
+  // Normalize to standard 24kHz mono PCM WAV for FFmpeg compatibility
+  await execFileAsync(
+    'ffmpeg',
+    ['-y', '-i', rawTmpPath, '-ac', '1', '-ar', '24000', '-c:a', 'pcm_s16le', params.outputPath],
+    {timeout: 30000},
+  );
+  try {
+    fs.unlinkSync(rawTmpPath);
+  } catch {
+    // ignore temp cleanup
+  }
+
+  const measuredDuration = await probeMediaDuration(params.outputPath);
+  if (!fs.existsSync(params.outputPath) || measuredDuration <= 0) {
+    throw new Error('Gradio Endpoint မှ ရရှိသော အသံဖိုင်ကို ဖတ်၍မရပါ။');
+  }
+
+  endpointConnectionVerified = true;
+  lastSynthesisVerified = true;
+
+  return {
+    outputPath: params.outputPath,
+    durationSeconds: measuredDuration,
+    sampleCount: Math.round(measuredDuration * 24000),
+  };
 }
 
 export async function testNaraConnection(): Promise<{
@@ -261,59 +505,31 @@ export async function testNaraConnection(): Promise<{
 
   if (endpointUrl) {
     lastEndpointTested = endpointUrl;
-    const base = endpointUrl.replace(/\/+$/, '');
-    const probePaths = ['/gradio_api/info', '/info', '/config', '/health'];
-    for (const suffix of probePaths) {
-      try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 8000);
-        const res = await fetch(`${base}${suffix}`, {
-          method: 'GET',
-          headers,
-          signal: controller.signal,
-        });
-        clearTimeout(timer);
-        if (res.ok) {
-          const text = await res.text();
-          let validSchema = false;
-          try {
-            const parsed = JSON.parse(text) as Record<string, unknown>;
-            validSchema = Boolean(
-              parsed &&
-                (parsed.named_endpoints ||
-                  parsed.unnamed_endpoints ||
-                  parsed.components ||
-                  parsed.dependencies ||
-                  parsed.status ||
-                  parsed.ok),
-            );
-          } catch {
-            validSchema = false;
-          }
-          if (validSchema) {
-            endpointConnectionVerified = true;
-            endpointVerificationDetail = `Endpoint (${base}${suffix}) နှင့် API Schema စစ်ဆေးမှု အောင်မြင်ပါသည်။`;
-            return {
-              ok: true,
-              connectionState: 'CONNECTED',
-              message: endpointVerificationDetail,
-            };
-          }
-        }
-      } catch {
-        // Try next candidate schema endpoint
-      }
+    try {
+      const schema = await inspectGradioEndpointSchema(endpointUrl);
+      cachedGradioSchema = schema;
+      endpointConnectionVerified = true;
+      endpointVerificationDetail = `Gradio Endpoint (${schema.baseUrl}${schema.apiPrefix}/info -> /${schema.fnName}) Schema စစ်ဆေးမှု အောင်မြင်ပါသည်။`;
+      return {
+        ok: true,
+        connectionState: 'CONNECTED',
+        message: endpointVerificationDetail,
+      };
+    } catch (err) {
+      endpointConnectionVerified = false;
+      endpointVerificationDetail =
+        err instanceof Error
+          ? `NOT CONNECTED: ${err.message}`
+          : 'NOT CONNECTED: Remote Endpoint Schema စစ်ဆေးမှု မအောင်မြင်ပါ။';
+      return {
+        ok: false,
+        connectionState: 'NOT CONNECTED',
+        message: endpointVerificationDetail,
+      };
     }
-    endpointConnectionVerified = false;
-    endpointVerificationDetail = `NOT CONNECTED: ${base} တွင် တကယ်အလုပ်လုပ်သော Gradio/Hosting API Schema မတွေ့ရှိပါ။`;
-    return {
-      ok: false,
-      connectionState: 'NOT CONNECTED',
-      message: endpointVerificationDetail,
-    };
   }
 
-  // Local ONNX mode: verify local ONNX weights + inference OR HF model repo access
+  // Local ONNX mode: verify local ONNX weights + synthesis
   const status = getNaraModelStatus();
   if (status.weightsDetected) {
     const testRes = await testNaraVoiceSynthesis(prefs.defaultVoiceId || 'shoon');
@@ -326,7 +542,6 @@ export async function testNaraConnection(): Promise<{
     };
   }
 
-  // If weights are not cached locally, verify Hugging Face repo + token reachability honestly, still NOT CONNECTED for TTS until downloaded
   const modelId = getNaraModelId();
   try {
     const controller = new AbortController();
@@ -348,7 +563,7 @@ export async function testNaraConnection(): Promise<{
       ok: false,
       connectionState: 'NOT CONNECTED',
       message:
-        'NOT CONNECTED: Hugging Face repo ကို တွေ့ရှိသော်လည်း Local ONNX Model ဖိုင်များ စက်ထဲသို့ မဒေါင်းလုဒ်ရသေးပါ (သို့မဟုတ် Hosting Endpoint ထည့်သွင်းပါ)။',
+        'NOT CONNECTED: Hugging Face repo ကို တွေ့ရှိသော်လည်း Local ONNX Model ဖိုင်များ စက်ထဲသို့ မဒေါင်းလုဒ်ရသေးပါ။',
     };
   } catch (err) {
     return {
@@ -372,7 +587,7 @@ async function downloadFileAtomic(url: string, destPath: string): Promise<void> 
   }
   const response = await fetch(url, {headers});
   if (!response.ok || !response.body) {
-    throw new Error(`Failed to download ${url} (HTTP ${response.status}).`);
+    throw new Error(`Hugging Face မှ "${path.basename(destPath)}" ဒေါင်းလုဒ် မအောင်မြင်ပါ (HTTP ${response.status})။`);
   }
   const arrayBuf = await response.arrayBuffer();
   fs.writeFileSync(tmpPath, Buffer.from(arrayBuf));
@@ -393,7 +608,7 @@ async function ensureVoiceAssetsCached(voiceId: string): Promise<string> {
 
   if ((missingShared.length > 0 || missingVoice.length > 0) && resources.insufficientStorage) {
     throw new Error(
-      `Insufficient disk space (${resources.freeStorageMb} MB free) to cache ${modelId} voice "${voiceId}".`,
+      `Nara Mini v1 (${voiceId}) အသံဖိုင် သိမ်းဆည်းရန် Disk နေရာလွတ် မလုံလောက်ပါ (${resources.freeStorageMb} MB)။`,
     );
   }
 
@@ -427,13 +642,12 @@ export async function loadNaraSession(voiceIdInput: string): Promise<LoadedNaraS
     const resources = getSystemResourceHeadroom();
     if (resources.insufficientMemory) {
       throw new Error(
-        `Insufficient free RAM (${resources.freeMemoryMb} MB) to load Nara Mini v1 ONNX model.`,
+        `Nara Mini v1 ONNX Model ဖွင့်ရန် RAM မလုံလောက်ပါ (${resources.freeMemoryMb} MB)။`,
       );
     }
 
     const voiceDir = await ensureVoiceAssetsCached(voice.id);
 
-    // Release previous voice model before loading new one (never hold multiple models in RAM)
     if (activeSession) {
       try {
         await activeSession.encoder.release();
@@ -486,9 +700,8 @@ function splitSpeechText(text: string, limit = 140): string[] {
   const sentences = text.split(/(?<=[။!?…\n])\s*/u);
   for (const sentence of sentences) {
     const trimmedSentence = sentence.trim();
-    if (!trimmedSentence) {
-      continue;
-    }
+    if (!trimmedSentence) continue;
+
     if (trimmedSentence.length <= limit) {
       units.push(trimmedSentence);
       continue;
@@ -508,42 +721,7 @@ function splitSpeechText(text: string, limit = 140): string[] {
       }
     }
   }
-
   return units;
-}
-
-async function phonemizePiecesWithOfficialFrontend(
-  modelDir: string,
-  pieces: string[],
-  vocab: Record<string, number>,
-): Promise<number[][]> {
-  const pyScript = [
-    'import sys, json, re',
-    'sys.path.insert(0, sys.argv[1])',
-    'from frontend.my_numbers import verbalize',
-    'from frontend.nara_frontend import phonemize, prepare_names',
-    'payload = json.loads(sys.stdin.read())',
-    'vocab = payload["vocab"]',
-    'out = []',
-    'for piece in payload["pieces"]:',
-    '    norm = verbalize(piece)',
-    '    prepped = prepare_names(norm)',
-    '    chars = phonemize(prepped)',
-    '    tokens = [vocab[c] for c in chars if c in vocab]',
-    '    out.append(tokens)',
-    'print(json.dumps(out))',
-  ].join('\n');
-
-  const {stdout} = await execFileAsync(
-    'python3',
-    ['-c', pyScript, modelDir],
-    {
-      timeout: 15000,
-      maxBuffer: 4 * 1024 * 1024,
-      ...( {input: JSON.stringify({pieces, vocab})} as Record<string, unknown> ),
-    },
-  );
-  return JSON.parse(stdout.trim()) as number[][];
 }
 
 async function phonemizePiecesSafe(
@@ -551,7 +729,6 @@ async function phonemizePiecesSafe(
   pieces: string[],
   vocab: Record<string, number>,
 ): Promise<number[][]> {
-  // Spawn python3 with stdin pipe reliably across Node versions
   const {spawn} = await import('node:child_process');
   const pyScript = [
     'import sys, json',
@@ -662,14 +839,26 @@ export async function synthesizeBurmeseSpeechToWav(params: {
 }> {
   const cleanText = params.text.trim();
   if (!cleanText) {
-    throw new Error('Cannot synthesize empty Burmese text.');
+    throw new Error('မြန်မာစာသား ဗလာဖြစ်နေသောကြောင့် အသံထုတ်လုပ်၍မရပါ။');
+  }
+
+  const prefs = getPreferences();
+  const endpointUrl = prefs.naraEndpoint?.trim();
+  if (endpointUrl) {
+    return synthesizeViaGradioEndpoint({
+      endpointUrl,
+      voiceId: getNaraVoice(params.voiceId).id,
+      text: cleanText,
+      outputPath: params.outputPath,
+      speechSpeed: params.speechSpeed,
+    });
   }
 
   const session = await loadNaraSession(params.voiceId);
   const modelDir = getNaraModelDir();
   const pieces = splitSpeechText(cleanText);
   if (pieces.length === 0) {
-    throw new Error('No speakable Burmese clauses found in text.');
+    throw new Error('အသံထုတ်လုပ်နိုင်သော မြန်မာဝါကျ မတွေ့ရှိပါ။');
   }
 
   const tokenLists = await phonemizePiecesSafe(
@@ -683,11 +872,9 @@ export async function synthesizeBurmeseSpeechToWav(params: {
   const pauseSamples = new Float32Array(Math.round(pauseSec * 24000));
 
   for (const tokens of tokenLists) {
-    if (tokens.length === 0) {
-      continue;
-    }
+    if (tokens.length === 0) continue;
     if (tokens.length > 508) {
-      throw new Error('A recap passage exceeded the 508-phoneme Nara Mini v1 context limit.');
+      throw new Error('စာသားအပိုင်းသည် Nara Mini v1 508-phoneme ကန့်သတ်ချက်ထက် ကျော်လွန်နေပါသည်။');
     }
 
     let bestIdx = 0;
@@ -721,14 +908,14 @@ export async function synthesizeBurmeseSpeechToWav(params: {
     for (let i = 0; i < durData.length; i++) {
       const d = Number(durData[i]);
       if (d < 1) {
-        throw new Error('Nara Mini v1 predicted invalid phoneme duration.');
+        throw new Error('Nara Mini v1 phoneme duration တွက်ချက်မှု မမှန်ကန်ပါ။');
       }
       durations.push(d);
       totalFrames += d;
     }
 
     if (totalFrames < 1 || totalFrames > 20000) {
-      throw new Error('Nara Mini v1 predicted invalid frame count.');
+      throw new Error('Nara Mini v1 frame count တွက်ချက်မှု မမှန်ကန်ပါ။');
     }
 
     const decOut = await session.decoder.run({
@@ -740,11 +927,11 @@ export async function synthesizeBurmeseSpeechToWav(params: {
     const firstKey = Object.keys(decOut)[0];
     const samples = decOut[firstKey].data as Float32Array;
     if (samples.length < 2400) {
-      throw new Error('Nara Mini v1 produced too few audio samples.');
+      throw new Error('Nara Mini v1 မှ ထုတ်လုပ်သော အသံနမူနာ အရေအတွက် နည်းပါးလွန်းပါသည်။');
     }
     for (let i = 0; i < samples.length; i++) {
       if (!Number.isFinite(samples[i])) {
-        throw new Error('Nara Mini v1 produced non-finite audio samples.');
+        throw new Error('Nara Mini v1 အသံနမူနာ ဒေတာ မှားယွင်းနေပါသည်။');
       }
     }
 
@@ -756,7 +943,7 @@ export async function synthesizeBurmeseSpeechToWav(params: {
 
   if (chunks.length === 0) {
     throw new Error(
-      'Nara Mini v1 could not produce Myanmar phonemes for this segment.',
+      'Nara Mini v1 သည် ဤစာသားအပိုင်းအတွက် မြန်မာ phoneme များ မထုတ်လုပ်နိုင်ပါ။',
     );
   }
 
@@ -772,12 +959,13 @@ export async function synthesizeBurmeseSpeechToWav(params: {
   const wavBuffer = encodeMonoWav24k(merged);
   fs.writeFileSync(params.outputPath, wavBuffer);
 
-  let probedDuration = await probeMediaDuration(params.outputPath);
+  // Measure actual WAV audio duration with FFprobe — never estimate by character count
+  const probedDuration = await probeMediaDuration(params.outputPath);
   let measuredDuration =
     probedDuration > 0 ? probedDuration : Math.round((merged.length / 24000) * 1000) / 1000;
 
   if (!fs.existsSync(params.outputPath) || fs.statSync(params.outputPath).size <= 44 || measuredDuration <= 0) {
-    throw new Error('Generated Nara Mini v1 audio file failed playability check.');
+    throw new Error('ထုတ်လုပ်ထားသော Nara Mini v1 အသံဖိုင်ကို ဖွင့်၍မရပါ။');
   }
 
   if (typeof params.speechSpeed === 'number' && Math.abs(params.speechSpeed - 1.0) > 0.02) {
@@ -849,7 +1037,3 @@ export async function testNaraVoiceSynthesis(voiceId: string): Promise<{
     };
   }
 }
-
-// Keep unused reference silenced without removing helper
-void execFileAsync;
-void phonemizePiecesWithOfficialFrontend;

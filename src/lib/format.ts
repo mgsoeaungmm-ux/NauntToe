@@ -1,4 +1,23 @@
-import type {ProjectStatus, StudioSettings, SubtitleFontSize} from '../types/recap';
+import type {
+  ProjectStatus,
+  StudioSettings,
+  SubtitleFontSize,
+  SubtitleOutline,
+  SubtitlePosition,
+} from '../types/recap';
+
+export function isProjectActiveProcessing(status: ProjectStatus | undefined): boolean {
+  return (
+    status === 'queued' ||
+    status === 'extracting_audio' ||
+    status === 'transcribing' ||
+    status === 'understanding' ||
+    status === 'scripting' ||
+    status === 'synthesizing' ||
+    status === 'subtitling' ||
+    status === 'rendering'
+  );
+}
 
 export function formatFileSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) {
@@ -65,7 +84,7 @@ export function getStatusLabel(status: ProjectStatus): string {
     case 'subtitling':
       return 'စာတန်းထိုး ဖန်တီးနေသည်';
     case 'ready_for_render':
-      return 'Render လုပ်ရန် အသင့်';
+      return 'Part 2 ပြီးဆုံး (Render အသင့်)';
     case 'rendering':
       return 'MP4 Render လုပ်နေသည်';
     case 'completed':
@@ -87,6 +106,28 @@ export function getSubtitleFontSizeLabel(size: SubtitleFontSize): string {
       return 'အကြီး';
     default:
       return 'အလတ်';
+  }
+}
+
+export function getSubtitleOutlineLabel(outline?: SubtitleOutline): string {
+  switch (outline) {
+    case 'thin':
+      return 'ပါး';
+    case 'thick':
+      return 'ထူ';
+    default:
+      return 'အလတ်';
+  }
+}
+
+export function getSubtitlePositionLabel(pos?: SubtitlePosition): string {
+  switch (pos) {
+    case 'top':
+      return 'အပေါ်';
+    case 'middle':
+      return 'အလယ်';
+    default:
+      return 'အောက်';
   }
 }
 
@@ -117,4 +158,6 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
   subtitlesEnabled: true,
   subtitleFontSize: 'medium',
   subtitleColor: '#FFFFFF',
+  subtitleOutline: 'medium',
+  subtitlePosition: 'bottom',
 };

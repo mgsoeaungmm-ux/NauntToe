@@ -9,6 +9,8 @@ import type {
   MaskedKeyStatus,
   ProjectTranscript,
   RecapSegment,
+  StoryAnalysis,
+  StoryCharacter,
 } from '../types.ts';
 
 export interface GroqServiceInfo {
@@ -22,6 +24,7 @@ export interface GroqServiceInfo {
 }
 
 export interface PlannedStorySegment {
+  sceneType: 'dialogue' | 'action';
   sourceStartSeconds: number;
   sourceEndSeconds: number;
   originalTranscript: string;
@@ -219,7 +222,7 @@ async function callGroqJson(
         },
         body: JSON.stringify({
           model,
-          temperature: 0.3,
+          temperature: 0.25,
           response_format: {type: 'json_object'},
           messages: [
             {role: 'system', content: systemPrompt},
@@ -283,11 +286,65 @@ function isObviousNonDialogueText(text: string): boolean {
   return stripped.length === 0;
 }
 
+interface ActionGapWindow {
+  gapIndex: number;
+  startSeconds: number;
+  endSeconds: number;
+  durationSeconds: number;
+}
+
+function detectCandidateActionGaps(
+  utterances: ProjectTranscript['utterances'],
+  durationSeconds: number,
+): ActionGapWindow[] {
+  const gaps: ActionGapWindow[] = [];
+  if (utterances.length === 0) return gaps;
+
+  const sorted = [...utterances].sort((a, b) => a.startSeconds - b.startSeconds);
+  const MIN_ACTION_GAP = 3.2;
+
+  if (sorted[0].startSeconds >= MIN_ACTION_GAP) {
+    gaps.push({
+      gapIndex: gaps.length,
+      startSeconds: 0,
+      endSeconds: Math.round(sorted[0].startSeconds * 1000) / 1000,
+      durationSeconds: Math.round(sorted[0].startSeconds * 1000) / 1000,
+    });
+  }
+
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const gapStart = sorted[i].endSeconds;
+    const gapEnd = sorted[i + 1].startSeconds;
+    const gapDur = gapEnd - gapStart;
+    if (gapDur >= MIN_ACTION_GAP) {
+      gaps.push({
+        gapIndex: gaps.length,
+        startSeconds: Math.round(gapStart * 1000) / 1000,
+        endSeconds: Math.round(gapEnd * 1000) / 1000,
+        durationSeconds: Math.round(gapDur * 1000) / 1000,
+      });
+    }
+  }
+
+  const lastEnd = sorted[sorted.length - 1].endSeconds;
+  if (durationSeconds > lastEnd + MIN_ACTION_GAP) {
+    gaps.push({
+      gapIndex: gaps.length,
+      startSeconds: Math.round(lastEnd * 1000) / 1000,
+      endSeconds: Math.round(durationSeconds * 1000) / 1000,
+      durationSeconds: Math.round((durationSeconds - lastEnd) * 1000) / 1000,
+    });
+  }
+
+  return gaps;
+}
+
 export async function understandMovieStoryWithGroq(params: {
   transcript: ProjectTranscript;
   durationSeconds: number;
 }): Promise<{
   storySummary: string;
+  storyAnalysis: StoryAnalysis;
   plannedSegments: PlannedStorySegment[];
   excludedNonDialogueCount: number;
 }> {
@@ -298,7 +355,9 @@ export async function understandMovieStoryWithGroq(params: {
     );
   }
 
-  const utterances = params.transcript.utterances;
+  const utterances = [...params.transcript.utterances].sort(
+    (a, b) => a.startSeconds - b.startSeconds,
+  );
   if (utterances.length === 0) {
     throw new Error('အချိန်မှတ်တမ်းပါ စကားပြောစာသား မရှိဘဲ ရုပ်ရှင်စကားပြောများကို ခွဲခြား၍မရပါ။');
   }
@@ -313,56 +372,64 @@ export async function understandMovieStoryWithGroq(params: {
     text: u.text,
   }));
 
+  const candidateGaps = detectCandidateActionGaps(utterances, params.durationSeconds);
+
   const systemPrompt = [
-    'You are a dialogue supervisor preparing a movie scene for Burmese character dubbing.',
-    'Inspect the timestamped AssemblyAI utterances in strict chronological order and identify ONLY spoken character dialogue.',
-    'Strict inclusion rules:',
-    '- INCLUDE: character conversations, questions and answers, arguments, emotional lines, short spoken reactions, and character speech.',
-    '- EXCLUDE (isDialogue=false): background music/singing lyrics, sound effects, [music], [applause], [laughter], environmental noise, unintelligible vocal filler, or off-screen non-character narration/announcements.',
-    'Strict timestamp & turn rules:',
-    '1. NEVER invent dialogue, names, or timestamps.',
-    '2. Keep each spoken dialogue utterance separate so original speaker turns, overlapping timing, and pauses are preserved.',
-    '3. Only combine adjacent utterances if BOTH belong to the EXACT SAME speakerId AND the pause between them is under 0.55 seconds AND total combined duration stays under 32 seconds.',
-    '4. NEVER combine different speakers or combine across pauses >= 0.55 seconds.',
-    '5. Output strict JSON: { "storySummary": string, "segments": Array<{ "startUtteranceIndex": number, "endUtteranceIndex": number, "isDialogue": boolean, "dialogueContext": string }> }.',
+    'You are an expert Burmese movie recap story analyst.',
+    'Analyze the AssemblyAI timestamped utterances and timeline action gaps in strict chronological order.',
+    'Your goals:',
+    '1. Identify the characters/speakers grounded strictly in the transcript (never invent fake events, fake character names, or fictional dialogue).',
+    '2. Understand how scenes connect chronologically (storySummary & sceneConnections in natural Burmese).',
+    '3. Prioritize important spoken character dialogues (isImportantDialogue=true) and trim only repetitive/redundant filler without distorting meaning.',
+    '4. Inspect candidate action/silent gaps (gapIndex) ONLY where a significant gap (>= 3.2s) occurs between spoken lines and decide whether an action/transition beat is genuinely needed to connect the story (includeActionGapIndexes). Do NOT invent off-screen events.',
+    '5. Keep original timestamps intact and strictly chronological.',
+    'Output strict JSON:',
+    '{',
+    '  "storySummary": string (clear Burmese summary of what happens),',
+    '  "sceneConnections": string (how scenes connect chronologically in Burmese),',
+    '  "characters": Array<{ "speakerId": string | null, "label": string, "role": string }>,',
+    '  "utteranceDecisions": Array<{ "utteranceIndex": number, "keep": boolean, "reason": string, "dialogueContext": string }>,',
+    '  "importantActionGaps": Array<{ "gapIndex": number, "include": boolean, "contextCue": string }>',
+    '}',
   ].join('\n');
 
   const userPrompt = JSON.stringify({
     videoDurationSeconds: params.durationSeconds,
+    languageDetected: params.transcript.languageCode,
     utterances: indexedUtterances,
+    candidateActionGaps: candidateGaps,
   });
 
   const parsed = (await callGroqJson(apiKey, models, systemPrompt, userPrompt)) as {
     storySummary?: string;
-    segments?: Array<{
-      startUtteranceIndex?: number;
-      endUtteranceIndex?: number;
-      isDialogue?: boolean;
+    sceneConnections?: string;
+    characters?: Array<{speakerId?: string | null; label?: string; role?: string}>;
+    utteranceDecisions?: Array<{
+      utteranceIndex?: number;
+      keep?: boolean;
+      reason?: string;
       dialogueContext?: string;
+    }>;
+    importantActionGaps?: Array<{
+      gapIndex?: number;
+      include?: boolean;
+      contextCue?: string;
     }>;
   };
 
-  const rawItems = Array.isArray(parsed.segments) ? parsed.segments : [];
-  const dialogueIndexDecision = new Map<number, {isDialogue: boolean; context: string}>();
-
-  for (const item of rawItems) {
-    const startIdx = Math.max(0, Math.min(utterances.length - 1, Number(item.startUtteranceIndex ?? -1)));
-    const endIdx = Math.max(startIdx, Math.min(utterances.length - 1, Number(item.endUtteranceIndex ?? startIdx)));
-    if (!Number.isFinite(startIdx) || startIdx < 0) {
-      continue;
-    }
-    const isDlg = item.isDialogue !== false;
-    const ctx = String(item.dialogueContext ?? '').trim();
-    for (let idx = startIdx; idx <= endIdx; idx++) {
-      dialogueIndexDecision.set(idx, {isDialogue: isDlg, context: ctx});
+  const decisionMap = new Map<number, {keep: boolean; context: string}>();
+  for (const item of parsed.utteranceDecisions ?? []) {
+    const idx = Number(item.utteranceIndex ?? -1);
+    if (Number.isInteger(idx) && idx >= 0 && idx < utterances.length) {
+      decisionMap.set(idx, {
+        keep: item.keep !== false,
+        context: String(item.dialogueContext ?? '').trim(),
+      });
     }
   }
 
   let excludedNonDialogueCount = 0;
-  const keptUtterances: Array<{
-    utterance: (typeof utterances)[number];
-    context: string;
-  }> = [];
+  const keptDialogues: PlannedStorySegment[] = [];
 
   for (let idx = 0; idx < utterances.length; idx++) {
     const u = utterances[idx];
@@ -370,23 +437,13 @@ export async function understandMovieStoryWithGroq(params: {
       excludedNonDialogueCount++;
       continue;
     }
-    const decision = dialogueIndexDecision.get(idx);
-    if (decision && !decision.isDialogue) {
+    const decision = decisionMap.get(idx);
+    if (decision && !decision.keep) {
       excludedNonDialogueCount++;
       continue;
     }
-    keptUtterances.push({
-      utterance: u,
-      context: decision?.context || u.text,
-    });
-  }
 
-  // Deterministic turn-preserving grouping:
-  // Only merge consecutive utterances if SAME speakerId, tiny pause (< 0.55s), and combined duration <= 32s.
-  const plannedSegments: PlannedStorySegment[] = [];
-  for (const entry of keptUtterances) {
-    const u = entry.utterance;
-    const prev = plannedSegments[plannedSegments.length - 1];
+    const prev = keptDialogues[keptDialogues.length - 1];
     const gap = prev ? u.startSeconds - prev.sourceEndSeconds : Infinity;
     const sameSpeaker =
       Boolean(prev) &&
@@ -395,32 +452,78 @@ export async function understandMovieStoryWithGroq(params: {
       prev.speakerId === u.speakerId;
     const combinedDuration = prev ? u.endSeconds - prev.sourceStartSeconds : Infinity;
 
-    if (prev && sameSpeaker && gap >= -0.05 && gap < 0.55 && combinedDuration <= 32) {
+    if (prev && sameSpeaker && gap >= -0.05 && gap < 0.55 && combinedDuration <= 30) {
       prev.sourceEndSeconds = Math.max(prev.sourceEndSeconds, u.endSeconds);
       prev.originalTranscript = `${prev.originalTranscript} ${u.text}`.trim();
-      prev.storyBeat = `${prev.storyBeat} ${entry.context}`.trim();
+      prev.storyBeat = `${prev.storyBeat} ${decision?.context || u.text}`.trim();
     } else {
-      plannedSegments.push({
+      keptDialogues.push({
+        sceneType: 'dialogue',
         sourceStartSeconds: u.startSeconds,
         sourceEndSeconds: u.endSeconds,
         originalTranscript: u.text,
         speakerId: u.speakerId,
-        storyBeat: entry.context || u.text,
+        storyBeat: decision?.context || u.text,
         isNonDialogueScene: false,
       });
     }
   }
 
+  const includedActions: PlannedStorySegment[] = [];
+  for (const act of parsed.importantActionGaps ?? []) {
+    if (!act.include) continue;
+    const gap = candidateGaps.find((g) => g.gapIndex === Number(act.gapIndex));
+    const cue = String(act.contextCue ?? '').trim();
+    if (!gap || !cue) continue;
+    includedActions.push({
+      sceneType: 'action',
+      sourceStartSeconds: gap.startSeconds,
+      sourceEndSeconds: gap.endSeconds,
+      originalTranscript: `[Action Scene: ${gap.startSeconds.toFixed(1)}s - ${gap.endSeconds.toFixed(1)}s] ${cue}`,
+      speakerId: null,
+      storyBeat: cue,
+      isNonDialogueScene: true,
+    });
+  }
+
+  // Merge dialogues + grounded action scenes strictly in chronological order
+  const plannedSegments = [...keptDialogues, ...includedActions].sort(
+    (a, b) => a.sourceStartSeconds - b.sourceStartSeconds,
+  );
+
   if (plannedSegments.length === 0) {
     throw new Error(
-      'စကားပြောမဟုတ်သော အသံများကို ဖယ်ရှားပြီးနောက် ဇာတ်ကောင်စကားပြော မကျန်ရှိတော့ပါ။',
+      'စကားပြောနှင့် ဇာတ်ဝင်ခန်းများကို စိစစ်ပြီးနောက် အသုံးပြုနိုင်သော Scene မကျန်ရှိတော့ပါ။',
     );
   }
 
+  const characters: StoryCharacter[] = Array.isArray(parsed.characters)
+    ? parsed.characters
+        .filter((c) => c && (c.label || c.speakerId))
+        .map((c) => ({
+          speakerId: c.speakerId ? String(c.speakerId) : null,
+          label: String(c.label || (c.speakerId ? `ဇာတ်ကောင် ${c.speakerId}` : 'ဇာတ်ကောင်')),
+          role: String(c.role || 'ဇာတ်ကောင်'),
+        }))
+    : [];
+
+  const storySummary =
+    String(parsed.storySummary ?? '').trim() ||
+    `စကားပြောအပိုင်း ${keptDialogues.length} ခုနှင့် အရေးကြီး Action ဇာတ်ဝင်ခန်း ${includedActions.length} ခုကို အစဉ်လိုက် ခွဲခြားပြီးပါပြီ။`;
+
+  const storyAnalysis: StoryAnalysis = {
+    summary: storySummary,
+    characters,
+    importantDialogueCount: keptDialogues.length,
+    importantActionCount: includedActions.length,
+    sceneConnections:
+      String(parsed.sceneConnections ?? '').trim() ||
+      'မူရင်းအချိန်မှတ်တမ်း အစဉ်အတိုင်း ဇာတ်လမ်းကို ချိတ်ဆက်ထားပါသည်။',
+  };
+
   return {
-    storySummary:
-      String(parsed.storySummary ?? '').trim() ||
-      `Isolated ${plannedSegments.length} spoken character dialogue segment(s) in chronological order.`,
+    storySummary,
+    storyAnalysis,
     plannedSegments,
     excludedNonDialogueCount,
   };
@@ -450,28 +553,30 @@ export async function generateBurmeseRecapSegments(params: {
   const models = await selectAvailableGroqModels(apiKey);
 
   const systemPrompt = [
-    'You are a Myanmar movie dialogue dubbing translator.',
-    'Translate each original character line directly into natural, everyday spoken Myanmar Burmese — the way ordinary Myanmar people naturally talk in daily life.',
-    'Strict dialogue translation rules:',
-    '1. DO NOT narrate or summarize in third person (never write "သူက ... လို့ ပြောတယ်" unless the character themselves said it). Keep the character\'s actual first/second-person voice, questions, jokes, arguments, and emotional reactions.',
-    '2. Use natural everyday conversational Burmese, familiar daily words, idiomatic expressions (e.g., "Look out!" -> "သတိထား။", "Did you see that?" -> "အဲဒါကို တွေ့လိုက်လား။"), and natural particles (ပါ၊ နော်၊ လေ၊ ပေါ့၊ လား၊ လဲ) ONLY where appropriate.',
-    '3. Avoid overly formal or literary Burmese (no သည်/၏/၌/၍ bookish style), word-for-word robotic phrasing, or added explanations.',
-    '4. Match length carefully: when the original line is short, keep the Burmese translation short and crisp while keeping full meaning. For longer turns, make sure the spoken Burmese fits comfortably within availableSeconds (~3.2 to 3.8 syllables per second).',
-    '5. Use ONLY Myanmar Unicode script and Burmese punctuation (၊ ။). Transliterate foreign character names/places phonetically in Myanmar Unicode (e.g., ဂျွန်, မေရီ, အက်ဒမ်) so Nara Mini v1 speaks cleanly.',
-    '6. NEVER output Speaker A, Speaker B, or any speaker labels in burmeseText.',
-    '7. Output strict JSON: { "segments": Array<{ "segmentIndex": number, "burmeseText": string }> }.',
+    'You are an experienced Burmese movie recap scriptwriter.',
+    'Write natural, everyday spoken Myanmar Burmese recap lines in strict chronological order matching each scene segment.',
+    'Strict writing rules:',
+    '1. Use everyday spoken Burmese (နေ့စဉ်သုံး မြန်မာစကားပြောပုံစံ — e.g., တယ်/နေတယ်/လိုက်တယ်/လား/ပေါ့). NEVER use formal bookish/literary translation style (NO သည်/၏/၌/၍).',
+    '2. For dialogue segments (sceneType="dialogue"): preserve each character\'s true meaning and speaking intent naturally without turning everything into dry robotic translation.',
+    '3. For important action scenes (sceneType="action"): briefly describe the scene transition naturally in spoken Burmese using ONLY the grounded scene context without inventing unseen events.',
+    '4. NEVER change chronological order.',
+    '5. NEVER include Speaker A / Speaker B / character prefixes, headings, introductions, or extra commentary.',
+    '6. Keep length natural so spoken Burmese fits comfortably inside availableSeconds (~3.2 to 3.8 syllables per second).',
+    '7. Output ONLY Myanmar Unicode script (transliterate foreign names phonetically in Myanmar Unicode) and Burmese punctuation (၊ ။).',
+    '8. Output strict JSON: { "segments": Array<{ "segmentIndex": number, "burmeseText": string }> }.',
   ].join('\n');
 
   const userPrompt = JSON.stringify({
     sceneContext: params.storySummary,
-    dialogueLines: params.plannedSegments.map((seg, idx) => ({
+    scenes: params.plannedSegments.map((seg, idx) => ({
       segmentIndex: idx,
-      speakerId: seg.speakerId,
+      sceneType: seg.sceneType,
       sourceStartSeconds: seg.sourceStartSeconds,
       sourceEndSeconds: seg.sourceEndSeconds,
       availableSeconds:
-        Math.round(Math.max(0.3, seg.sourceEndSeconds - seg.sourceStartSeconds) * 1000) / 1000,
-      originalDialogue: seg.originalTranscript,
+        Math.round(Math.max(0.4, seg.sourceEndSeconds - seg.sourceStartSeconds) * 1000) / 1000,
+      originalContent: seg.originalTranscript,
+      storyBeat: seg.storyBeat,
       prevLine: idx > 0 ? params.plannedSegments[idx - 1].originalTranscript : null,
       nextLine:
         idx < params.plannedSegments.length - 1
@@ -497,13 +602,14 @@ export async function generateBurmeseRecapSegments(params: {
   return params.plannedSegments.map((seg, idx) => {
     const burmeseText = mapByIdx.get(idx);
     if (!burmeseText) {
-      throw new Error(`Groq did not produce Burmese dialogue translation for segment ${idx + 1}.`);
+      throw new Error(`Groq မှ အပိုင်း ${idx + 1} အတွက် မြန်မာ Recap စာသား ပြန်မရရှိပါ။`);
     }
     const originalDurationSeconds =
       Math.round(Math.max(0, seg.sourceEndSeconds - seg.sourceStartSeconds) * 1000) / 1000;
     return {
       id: crypto.randomUUID(),
       index: idx,
+      sceneType: seg.sceneType,
       sourceStartSeconds: seg.sourceStartSeconds,
       sourceEndSeconds: seg.sourceEndSeconds,
       originalDurationSeconds,
@@ -533,22 +639,22 @@ export async function condenseBurmeseSegmentWithGroq(params: {
 }): Promise<string> {
   const apiKey = getGroqApiKey();
   if (!apiKey) {
-    throw new Error('Groq API key is missing.');
+    throw new Error('Groq API ကီး မရှိသေးပါ။');
   }
   const models = await selectAvailableGroqModels(apiKey);
 
   const systemPrompt = [
-    'Rewrite this spoken Burmese movie dialogue line into shorter, punchier everyday conversational Myanmar Burmese so it fits inside targetMaxSeconds when spoken aloud.',
+    'Rewrite this spoken Burmese movie recap line into shorter, punchier everyday conversational Myanmar Burmese so it fits inside targetMaxSeconds when spoken aloud.',
     'Rules:',
-    '1. Keep the exact character perspective, meaning, and emotional intent of originalDialogue.',
-    '2. Use natural everyday spoken Burmese (NOT literary/formal prose, NOT third-person narration).',
-    '3. Trim filler words and wordiness so the spoken length drops noticeably below currentDurationSeconds.',
-    '4. Use ONLY Myanmar Unicode script (transliterate foreign names phonetically, no English letters, no speaker labels).',
+    '1. Keep the exact meaning and character intent of originalContent.',
+    '2. Use natural everyday spoken Burmese (NOT literary/formal prose, NO speaker labels).',
+    '3. Trim filler words so the spoken length drops noticeably below currentDurationSeconds.',
+    '4. Use ONLY Myanmar Unicode script (transliterate foreign names phonetically).',
     '5. Output strict JSON: { "burmeseText": string }.',
   ].join('\n');
 
   const userPrompt = JSON.stringify({
-    originalDialogue: params.originalTranscript,
+    originalContent: params.originalTranscript,
     currentBurmeseText: params.currentBurmeseText,
     currentDurationSeconds: params.currentDurationSeconds,
     targetMaxSeconds: params.targetMaxSeconds,

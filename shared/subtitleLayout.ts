@@ -1,5 +1,7 @@
 export type SubtitleSizeKey = 'small' | 'medium' | 'large';
 export type SubtitleColorHex = '#FFFFFF' | '#FACC15' | '#67E8F9';
+export type SubtitleOutlineKey = 'thin' | 'medium' | 'thick';
+export type SubtitlePositionKey = 'bottom' | 'middle' | 'top';
 
 export interface VideoSubtitleMetrics {
   videoWidth: number;
@@ -10,6 +12,8 @@ export interface VideoSubtitleMetrics {
   lineHeight: number;
   marginXNorm: number;
   marginBottomNorm: number;
+  marginTopNorm: number;
+  position: SubtitlePositionKey;
   maxWidthNorm: number;
   marginXPx: number;
   marginBottomPx: number;
@@ -25,9 +29,10 @@ export interface RenderedVideoRect {
   isNineBySixteen: boolean;
 }
 
-// Normalized [0..1] safe-area coordinates shared by both live preview and FFmpeg ASS burn-in
+// Normalized [0..1] safe-area coordinates shared by live preview and subtitle layout
 export const SUBTITLE_MARGIN_X_NORM = 0.06; // 6% horizontal safe inset on both left and right
 export const SUBTITLE_MARGIN_BOTTOM_NORM = 0.085; // 8.5% bottom safe padding above lower edge
+export const SUBTITLE_MARGIN_TOP_NORM = 0.085; // 8.5% top safe padding below upper edge
 export const SUBTITLE_MAX_WIDTH_NORM = 1 - SUBTITLE_MARGIN_X_NORM * 2; // 0.88 of actual video frame width
 
 // Video-relative font size ratios (fraction of min(videoWidth, videoHeight))
@@ -37,25 +42,34 @@ const FONT_SIZE_RATIO: Record<SubtitleSizeKey, number> = {
   large: 0.048,
 };
 
+const OUTLINE_RATIO: Record<SubtitleOutlineKey, number> = {
+  thin: 0.06,
+  medium: 0.095,
+  thick: 0.135,
+};
+
 export function computeSubtitleMetrics(
   videoWidth: number,
   videoHeight: number,
   fontSizeKey: SubtitleSizeKey,
+  outlineKey: SubtitleOutlineKey = 'medium',
+  positionKey: SubtitlePositionKey = 'bottom',
 ): VideoSubtitleMetrics {
   const safeW = Math.max(120, videoWidth || 720);
   const safeH = Math.max(120, videoHeight || 1280);
   const minDim = Math.min(safeW, safeH);
   const ratio = FONT_SIZE_RATIO[fontSizeKey] ?? FONT_SIZE_RATIO.medium;
+  const outlineRatio = OUTLINE_RATIO[outlineKey] ?? OUTLINE_RATIO.medium;
 
   const fontSizePx = Math.max(8, Math.round(minDim * ratio * 100) / 100);
-  const outlinePx = Math.max(1, Math.round(fontSizePx * 0.085 * 100) / 100);
+  const outlinePx = Math.max(0.8, Math.round(fontSizePx * outlineRatio * 100) / 100);
   const shadowPx = Math.max(0.5, Math.round(fontSizePx * 0.025 * 100) / 100);
 
   const marginXPx = Math.max(6, Math.round(safeW * SUBTITLE_MARGIN_X_NORM));
   const marginBottomPx = Math.max(8, Math.round(safeH * SUBTITLE_MARGIN_BOTTOM_NORM));
   const safeWidthPx = Math.max(40, safeW - marginXPx * 2);
 
-  // Average Myanmar grapheme cluster width is ~0.9em; keep comfortable headroom so lines never touch edges
+  // Average Myanmar Unicode grapheme cluster width is ~0.92em; keep comfortable headroom inside safe frame
   const maxGraphemesPerLine = Math.max(
     12,
     Math.min(44, Math.floor(safeWidthPx / (fontSizePx * 0.92))),
@@ -67,9 +81,11 @@ export function computeSubtitleMetrics(
     fontSizePx,
     outlinePx,
     shadowPx,
-    lineHeight: 1.38,
+    lineHeight: 1.42,
     marginXNorm: SUBTITLE_MARGIN_X_NORM,
     marginBottomNorm: SUBTITLE_MARGIN_BOTTOM_NORM,
+    marginTopNorm: SUBTITLE_MARGIN_TOP_NORM,
+    position: positionKey,
     maxWidthNorm: SUBTITLE_MAX_WIDTH_NORM,
     marginXPx,
     marginBottomPx,
@@ -79,8 +95,8 @@ export function computeSubtitleMetrics(
 }
 
 /**
- * Computes the exact rendered video frame rectangle inside a 9:16 preview container
- * using object-contain geometry (exact 100% fill for 9:16 videos, uncropped centered fit otherwise).
+ * Computes the exact rendered video frame rectangle inside a preview container
+ * using object-contain geometry (exact 100% fill for matching aspect videos, uncropped centered fit otherwise).
  */
 export function computeRenderedVideoRect(
   containerWidth: number,
@@ -119,7 +135,7 @@ export function computeRenderedVideoRect(
 /**
  * Wraps Myanmar Unicode text cleanly using Intl.Segmenter grapheme clusters
  * so consonant stacks, medials, and vowel marks are never split mid-cluster
- * and lines stay inside the safe video width without re-joining overflow lines.
+ * and lines stay readable inside the safe video width.
  */
 export function wrapMyanmarSubtitleLinesShared(
   text: string,
