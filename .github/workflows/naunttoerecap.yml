@@ -48,7 +48,13 @@ jobs:
         run: |
           npm install @capacitor/core @capacitor/android @capacitor/cli --legacy-peer-deps
 
-      # 7. Configure Android project (preserve existing Package Name com.naunttoe.ntrecap)
+      # 7. Build web assets before creating or syncing the Android project
+      - name: Build Web Application
+        run: npm run build
+        env:
+          VITE_API_BASE_URL: ${{ secrets.NT_RECAP_API_URL }}
+
+      # 8. Configure Android project (preserve existing Package Name com.naunttoe.ntrecap)
       - name: Configure Capacitor
         run: |
           if [ ! -f capacitor.config.ts ] && \
@@ -61,13 +67,7 @@ jobs:
             npx cap add android
           fi
 
-      # 8. Build React and Vite
-      - name: Build Web Application
-        run: npm run build
-        env:
-          VITE_API_BASE_URL: ${{ secrets.NT_RECAP_API_URL }}
-
-      # 9. Sync Android
+      # 9. Copy the completed web build into Android assets
       - name: Sync Android Project
         run: npx cap sync android
 
