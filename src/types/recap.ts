@@ -88,6 +88,18 @@ export interface StoryCharacter {
   speakerId: string | null;
   label: string;
   role: string;
+  gender?: 'Female' | 'Male' | 'Unknown';
+  relationship?: string;
+}
+
+export interface CharacterVoiceAssignment {
+  speakerId: string;
+  characterLabel: string;
+  role: string;
+  gender: 'Female' | 'Male' | 'Unknown';
+  relationship?: string;
+  voiceId: string;
+  utteranceCount?: number;
 }
 
 export interface StoryAnalysis {
@@ -110,6 +122,9 @@ export interface RecapSegment {
   originalTranscript: string;
   burmeseText: string;
   speakerId: string | null;
+  characterLabel?: string | null;
+  speakingTone?: string | null;
+  voiceId?: string | null;
   audioDurationSeconds: number;
   audioFilePath: string | null;
   audioUrl: string | null;
@@ -177,6 +192,7 @@ export interface RecapProject {
   transcript: ProjectTranscript | null;
   storySummary: string | null;
   storyAnalysis?: StoryAnalysis | null;
+  characterVoices?: CharacterVoiceAssignment[];
   segments: RecapSegment[];
   subtitles?: SubtitleCueItem[];
   subtitleFilePath: string | null;

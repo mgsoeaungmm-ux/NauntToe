@@ -14,6 +14,7 @@ import {
 import {StudioStepBar} from '../components/StudioStepBar';
 import {
   fetchSettingsStatus,
+  redubSegmentApi,
   regenerateVoiceoverApi,
   resolveApiUrl,
   testNaraVoice,
@@ -62,6 +63,7 @@ export function VoiceoverStudioPage({
   } | null>(null);
 
   const [testingVoice, setTestingVoice] = useState(false);
+  const [redubbingId, setRedubbingId] = useState<string | null>(null);
   const [sampleAudioUrl, setSampleAudioUrl] = useState<string | null>(null);
   const [voiceResult, setVoiceResult] = useState<{
     ok: boolean;
@@ -152,7 +154,7 @@ export function VoiceoverStudioPage({
       setVoiceResult({
         ok: true,
         message:
-          'ရွေးချယ်ထားသော အသံနှင့် အမြန်နှုန်းဖြင့် Voiceover နှင့် စာတန်းထိုးများ အသစ်ထုတ်လုပ်နေပါပြီ။',
+          'ရွေးချယ်ထားသော ဇာတ်ကောင်အသံများနှင့် အမြန်နှုန်းဖြင့် Voiceover နှင့် စာတန်းထိုးများ အသစ်ထုတ်လုပ်နေပါပြီ။',
       });
     } catch (err) {
       setVoiceResult({
@@ -162,6 +164,28 @@ export function VoiceoverStudioPage({
       });
     } finally {
       setRegenerating(false);
+    }
+  }
+
+  async function handleRedubSegmentQuick(segmentId: string, segNumber: number) {
+    if (!project) return;
+    setRedubbingId(segmentId);
+    setVoiceResult(null);
+    try {
+      const updated = await redubSegmentApi(project.id, segmentId);
+      onProjectUpdated(updated);
+      setVoiceResult({
+        ok: true,
+        message: `အပိုင်း ${segNumber} ကို အသံပြန်သွင်းပြီး Timeline ချိန်ကိုက်ပြီးပါပြီ။`,
+      });
+    } catch (err) {
+      setVoiceResult({
+        ok: false,
+        message:
+          err instanceof Error ? err.message : `အပိုင်း ${segNumber} အသံပြန်သွင်း၍မရပါ။`,
+      });
+    } finally {
+      setRedubbingId(null);
     }
   }
 
@@ -397,7 +421,7 @@ export function VoiceoverStudioPage({
                   </p>
                   <audio
                     controls
-                    src={resolveApiUrl(project.combinedVoiceoverUrl)}
+                    src={resolveApiUrl(`${project.combinedVoiceoverUrl}?v=${project.updatedAt}`)}
                     className="w-full h-10"
                   />
                 </div>
@@ -410,9 +434,16 @@ export function VoiceoverStudioPage({
                       className="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-2"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                        <span className="font-semibold text-slate-900">
-                          အပိုင်း {seg.index + 1} · {seg.audioDurationSeconds.toFixed(2)}s
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-slate-900">
+                            အပိုင်း {seg.index + 1} · {seg.audioDurationSeconds.toFixed(2)}s
+                          </span>
+                          {(seg.characterLabel || seg.voiceId) && (
+                            <span className="text-[11px] font-medium text-sky-800 bg-sky-50 border border-sky-200 px-2 py-0.5 rounded-md">
+                              {seg.characterLabel || 'ဇာတ်ကောင်'} · {seg.voiceId || project.settings.voiceId}
+                            </span>
+                          )}
+                        </div>
                         <span className="font-mono text-slate-500">
                           {formatTimestampPrecise(seg.timelineStartSeconds)} →{' '}
                           {formatTimestampPrecise(seg.timelineEndSeconds)}
@@ -426,13 +457,32 @@ export function VoiceoverStudioPage({
                           {seg.timingNote}
                         </p>
                       )}
-                      {seg.audioUrl && (
-                        <audio
-                          controls
-                          src={resolveApiUrl(seg.audioUrl)}
-                          className="w-full h-8"
-                        />
-                      )}
+                      <div className="flex flex-wrap items-center gap-2">
+                        {seg.audioUrl && (
+                          <audio
+                            controls
+                            src={resolveApiUrl(
+                              `${seg.audioUrl}?v=${seg.audioDurationSeconds}_${seg.timelineStartSeconds}`,
+                            )}
+                            className="flex-1 min-w-[180px] h-8"
+                          />
+                        )}
+                        <button
+                          type="button"
+                          disabled={isRunning || regenerating || redubbingId !== null}
+                          onClick={() =>
+                            void handleRedubSegmentQuick(seg.id, seg.index + 1)
+                          }
+                          className="min-h-[32px] px-2.5 rounded-lg bg-white hover:bg-sky-50 border border-slate-200 text-sky-700 text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                        >
+                          {redubbingId === seg.id ? (
+                            <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                          )}
+                          <span>ပြန်သွင်း</span>
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>

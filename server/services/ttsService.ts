@@ -155,8 +155,70 @@ export function isVerifiedNaraVoice(voiceId: string): boolean {
   return NARA_MINI_VOICES.some((voice) => voice.id === voiceId);
 }
 
+export function assertVerifiedNaraVoice(voiceId: string): NaraVoiceOption {
+  const cleanId = String(voiceId ?? '').trim();
+  const found = NARA_MINI_VOICES.find((voice) => voice.id === cleanId);
+  if (!found) {
+    const allowed = NARA_MINI_VOICES.map((v) => v.id).join(', ');
+    throw new Error(
+      `ရွေးချယ်ထားသော Voice (${cleanId || 'empty'}) ကို Nara Mini v1 တွင် မရရှိနိုင်ပါ။ ရရှိနိုင်သော Voice များ: ${allowed}။`,
+    );
+  }
+  return found;
+}
+
 export function getNaraVoice(voiceId: string): NaraVoiceOption {
-  return NARA_MINI_VOICES.find((voice) => voice.id === voiceId) ?? NARA_MINI_VOICES[0];
+  return assertVerifiedNaraVoice(voiceId);
+}
+
+const ASCII_DIGIT_TO_MYANMAR: Record<string, string> = {
+  '0': '၀',
+  '1': '၁',
+  '2': '၂',
+  '3': '၃',
+  '4': '၄',
+  '5': '၅',
+  '6': '၆',
+  '7': '၇',
+  '8': '၈',
+  '9': '၉',
+};
+
+export function validateMyanmarDialogueForNara(rawText: string): {
+  normalizedText: string;
+  warnings: string[];
+} {
+  const warnings: string[] = [];
+  let cleaned = String(rawText ?? '')
+    .replace(/^(?:Speaker\s+[A-Z0-9]+|[A-Z])\s*:\s*/gim, '')
+    .replace(/[\u200B\u200C\u200D\uFEFF]/g, '')
+    .replace(/[*_`#~^|<>{}\[\]]/g, '')
+    .replace(/[!?]+/g, '။')
+    .replace(/\.\.\.+/g, '၊')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (/[0-9]/.test(cleaned)) {
+    cleaned = cleaned.replace(/[0-9]/g, (d) => ASCII_DIGIT_TO_MYANMAR[d] ?? d);
+  }
+
+  const latinWords = cleaned.match(/[A-Za-z]{2,}/g);
+  if (latinWords && latinWords.length > 0) {
+    warnings.push(
+      `အင်္ဂလိပ်စာလုံး (${latinWords.slice(0, 3).join(', ')}) ပါဝင်နေသဖြင့် မြန်မာအသံထွက် မပြည့်စုံနိုင်ပါ။`,
+    );
+  }
+
+  if (!/[\u1000-\u109F]/.test(cleaned)) {
+    throw new Error(
+      'မြန်မာ Unicode စာသား မပါဝင်သောကြောင့် Nara Mini v1 ဖြင့် အသံသွင်း၍မရပါ။',
+    );
+  }
+
+  return {
+    normalizedText: cleaned,
+    warnings,
+  };
 }
 
 function getSystemResourceHeadroom(): {
@@ -625,7 +687,7 @@ async function ensureVoiceAssetsCached(voiceId: string): Promise<string> {
 }
 
 export async function loadNaraSession(voiceIdInput: string): Promise<LoadedNaraSession> {
-  const voice = getNaraVoice(voiceIdInput);
+  const voice = assertVerifiedNaraVoice(voiceIdInput);
 
   if (activeSession && activeSession.voiceId === voice.id) {
     return activeSession;
@@ -837,7 +899,8 @@ export async function synthesizeBurmeseSpeechToWav(params: {
   durationSeconds: number;
   sampleCount: number;
 }> {
-  const cleanText = params.text.trim();
+  const verifiedVoice = assertVerifiedNaraVoice(params.voiceId);
+  const {normalizedText: cleanText} = validateMyanmarDialogueForNara(params.text);
   if (!cleanText) {
     throw new Error('မြန်မာစာသား ဗလာဖြစ်နေသောကြောင့် အသံထုတ်လုပ်၍မရပါ။');
   }
@@ -847,14 +910,14 @@ export async function synthesizeBurmeseSpeechToWav(params: {
   if (endpointUrl) {
     return synthesizeViaGradioEndpoint({
       endpointUrl,
-      voiceId: getNaraVoice(params.voiceId).id,
+      voiceId: verifiedVoice.id,
       text: cleanText,
       outputPath: params.outputPath,
       speechSpeed: params.speechSpeed,
     });
   }
 
-  const session = await loadNaraSession(params.voiceId);
+  const session = await loadNaraSession(verifiedVoice.id);
   const modelDir = getNaraModelDir();
   const pieces = splitSpeechText(cleanText);
   if (pieces.length === 0) {
@@ -871,8 +934,13 @@ export async function synthesizeBurmeseSpeechToWav(params: {
   const pauseSec = Math.min(0.55, Math.max(0.12, params.interSentencePauseSeconds ?? 0.22));
   const pauseSamples = new Float32Array(Math.round(pauseSec * 24000));
 
-  for (const tokens of tokenLists) {
-    if (tokens.length === 0) continue;
+  for (let pieceIdx = 0; pieceIdx < tokenLists.length; pieceIdx++) {
+    const tokens = tokenLists[pieceIdx];
+    if (tokens.length === 0) {
+      throw new Error(
+        `Nara Mini v1 သည် စာသား ("${pieces[pieceIdx].slice(0, 40)}") အတွက် မြန်မာအသံထွက် Phoneme မတွေ့ရှိပါ — စာလုံးပေါင်းနှင့် မြန်မာ Unicode ကို စစ်ဆေးပါ။`,
+      );
+    }
     if (tokens.length > 508) {
       throw new Error('စာသားအပိုင်းသည် Nara Mini v1 508-phoneme ကန့်သတ်ချက်ထက် ကျော်လွန်နေပါသည်။');
     }

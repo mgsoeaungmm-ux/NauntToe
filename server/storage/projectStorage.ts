@@ -195,10 +195,14 @@ function normalizeProject(raw: Partial<RecapProject>): RecapProject {
     transcript: raw.transcript ?? null,
     storySummary: raw.storySummary ?? null,
     storyAnalysis: raw.storyAnalysis ?? null,
+    characterVoices: Array.isArray(raw.characterVoices) ? raw.characterVoices : [],
     segments: Array.isArray(raw.segments)
       ? raw.segments.map((seg) => ({
           ...seg,
           sceneType: seg.sceneType ?? (seg.isNonDialogueScene ? 'action' : 'dialogue'),
+          characterLabel: seg.characterLabel ?? null,
+          speakingTone: seg.speakingTone ?? null,
+          voiceId: seg.voiceId ?? null,
           originalDurationSeconds:
             typeof seg.originalDurationSeconds === 'number'
               ? seg.originalDurationSeconds
@@ -303,6 +307,7 @@ export function createProject(params: {
     transcript: null,
     storySummary: null,
     storyAnalysis: null,
+    characterVoices: [],
     segments: [],
     subtitles: [],
     subtitleFilePath: null,
@@ -354,6 +359,7 @@ export function updateProject(
       | 'transcript'
       | 'storySummary'
       | 'storyAnalysis'
+      | 'characterVoices'
       | 'segments'
       | 'subtitles'
       | 'subtitleFilePath'

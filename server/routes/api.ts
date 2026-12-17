@@ -13,9 +13,11 @@ import {
 import {getGroqServiceInfo, testGroqConnection} from '../services/groqRecapService.ts';
 import {
   isProjectProcessing,
+  reassembleAudioAndSubtitlesFromSegments,
   runAudioExtractionOnly,
   runRecapPipelinePart2,
   runRenderPipelinePart3Only,
+  runSingleSegmentRedub,
   runVoiceoverAndSubtitlesRegen,
 } from '../services/pipelineService.ts';
 import {runPreparationChecks} from '../services/preparationService.ts';
@@ -29,6 +31,7 @@ import {
 } from '../services/transcriptionService.ts';
 import {
   NARA_MINI_VOICES,
+  assertVerifiedNaraVoice,
   getNaraModelStatus,
   isVerifiedNaraVoice,
   resetNaraEndpointVerification,
@@ -53,6 +56,7 @@ import {
   savePreferences,
 } from '../storage/secretStorage.ts';
 import type {
+  CharacterVoiceAssignment,
   StudioSettings,
   SubtitleColor,
   SubtitleCueItem,
@@ -409,7 +413,7 @@ export function createApiRouter(): express.Router {
     fs.createReadStream(filePath).pipe(res);
   });
 
-  router.patch('/projects/:id', (req: Request, res: Response) => {
+  router.patch('/projects/:id', async (req: Request, res: Response) => {
     const id = String(req.params.id);
     const existing = getProjectById(id);
     if (!existing) {
@@ -421,7 +425,23 @@ export function createApiRouter(): express.Router {
       title?: unknown;
       durationSeconds?: unknown;
       settings?: Partial<StudioSettings>;
-      segmentEdits?: Array<{id: string; burmeseText: string}>;
+      characterVoices?: Array<{
+        speakerId?: unknown;
+        characterLabel?: unknown;
+        role?: unknown;
+        gender?: unknown;
+        relationship?: unknown;
+        voiceId?: unknown;
+      }>;
+      segmentEdits?: Array<{
+        id: string;
+        burmeseText?: string;
+        voiceId?: string;
+        characterLabel?: string;
+        timelineStartSeconds?: number;
+        timelineEndSeconds?: number;
+      }>;
+      deleteSegmentIds?: string[];
       subtitleCues?: Array<{
         id?: unknown;
         startSeconds?: unknown;
@@ -443,27 +463,200 @@ export function createApiRouter(): express.Router {
         ? Math.round(body.durationSeconds * 10) / 10
         : existing.durationSeconds;
 
+    if (body.settings?.voiceId !== undefined) {
+      try {
+        assertVerifiedNaraVoice(String(body.settings.voiceId));
+      } catch (err) {
+        res.status(400).json({error: err instanceof Error ? err.message : 'Voice မမှန်ကန်ပါ။'});
+        return;
+      }
+    }
+
     const nextSettings = body.settings
       ? sanitizeSettings({...existing.settings, ...body.settings}, existing.settings.voiceId)
       : existing.settings;
 
-    let nextSegments = existing.segments;
+    // 1) Handle character voice assignments update (strict validation — NO silent fallback)
+    let nextCharacterVoices: CharacterVoiceAssignment[] | undefined = existing.characterVoices;
+    const updatedSpeakerVoiceMap = new Map<string, {voiceId: string; label?: string}>();
+
+    if (Array.isArray(body.characterVoices)) {
+      const existingBySpeaker = new Map(
+        (existing.characterVoices ?? []).map((cv) => [cv.speakerId, cv]),
+      );
+      const parsedList: CharacterVoiceAssignment[] = [];
+      for (const item of body.characterVoices) {
+        const speakerId = typeof item?.speakerId === 'string' ? item.speakerId.trim() : '';
+        const rawVoice = typeof item?.voiceId === 'string' ? item.voiceId.trim() : '';
+        if (!speakerId) continue;
+        try {
+          const verified = assertVerifiedNaraVoice(rawVoice);
+          const prev = existingBySpeaker.get(speakerId);
+          const characterLabel =
+            typeof item?.characterLabel === 'string' && item.characterLabel.trim()
+              ? item.characterLabel.trim()
+              : prev?.characterLabel || `ဇာတ်ကောင် ${speakerId}`;
+          parsedList.push({
+            speakerId,
+            characterLabel,
+            role:
+              typeof item?.role === 'string' && item.role.trim()
+                ? item.role.trim()
+                : prev?.role || 'ဇာတ်ကောင်',
+            gender:
+              item?.gender === 'Female' || item?.gender === 'Male' || item?.gender === 'Unknown'
+                ? item.gender
+                : prev?.gender ?? 'Unknown',
+            relationship:
+              typeof item?.relationship === 'string' && item.relationship.trim()
+                ? item.relationship.trim()
+                : prev?.relationship,
+            voiceId: verified.id,
+            utteranceCount: prev?.utteranceCount,
+          });
+          updatedSpeakerVoiceMap.set(speakerId, {voiceId: verified.id, label: characterLabel});
+        } catch (err) {
+          res.status(400).json({error: err instanceof Error ? err.message : 'Character voice မမှန်ကန်ပါ။'});
+          return;
+        }
+      }
+      nextCharacterVoices = parsedList;
+    }
+
+    let nextSegments = [...existing.segments];
+    let timelineNeedsReassemble = false;
+
+    if (updatedSpeakerVoiceMap.size > 0) {
+      nextSegments = nextSegments.map((seg) => {
+        if (!seg.speakerId || !updatedSpeakerVoiceMap.has(seg.speakerId)) {
+          return seg;
+        }
+        const mapped = updatedSpeakerVoiceMap.get(seg.speakerId)!;
+        return {
+          ...seg,
+          voiceId: mapped.voiceId,
+          characterLabel: mapped.label ?? seg.characterLabel,
+        };
+      });
+    }
+
+    // 2) Handle segment deletions
+    if (Array.isArray(body.deleteSegmentIds) && body.deleteSegmentIds.length > 0) {
+      const deleteSet = new Set(body.deleteSegmentIds.filter((s) => typeof s === 'string'));
+      for (const seg of nextSegments) {
+        if (deleteSet.has(seg.id) && seg.audioFilePath) {
+          const safeSegAudio = resolveSafeProjectArtifactPath(id, seg.audioFilePath);
+          if (safeSegAudio && fs.existsSync(safeSegAudio)) {
+            try {
+              fs.unlinkSync(safeSegAudio);
+            } catch {
+              // ignore cleanup errors
+            }
+          }
+        }
+      }
+      const beforeCount = nextSegments.length;
+      nextSegments = nextSegments.filter((seg) => !deleteSet.has(seg.id));
+      if (nextSegments.length !== beforeCount) {
+        timelineNeedsReassemble = true;
+      }
+    }
+
+    // 3) Handle per-segment edits (text, voiceId, timing, characterLabel)
     if (Array.isArray(body.segmentEdits) && body.segmentEdits.length > 0) {
-      const editMap = new Map(
-        body.segmentEdits
-          .filter((item) => typeof item?.id === 'string' && typeof item?.burmeseText === 'string')
-          .map((item) => [item.id, item.burmeseText.trim()]),
-      );
-      nextSegments = existing.segments.map((seg) =>
-        editMap.has(seg.id) && editMap.get(seg.id)
-          ? {...seg, burmeseText: editMap.get(seg.id)!}
-          : seg,
-      );
+      const editMap = new Map<
+        string,
+        {
+          burmeseText?: string;
+          voiceId?: string;
+          characterLabel?: string;
+          timelineStartSeconds?: number;
+          timelineEndSeconds?: number;
+        }
+      >();
+      for (const item of body.segmentEdits) {
+        if (typeof item?.id !== 'string') continue;
+        if (typeof item.voiceId === 'string' && item.voiceId.trim()) {
+          try {
+            assertVerifiedNaraVoice(item.voiceId);
+          } catch (err) {
+            res.status(400).json({error: err instanceof Error ? err.message : 'Segment voice မမှန်ကန်ပါ။'});
+            return;
+          }
+        }
+        editMap.set(item.id, item);
+      }
+
+      nextSegments = nextSegments.map((seg) => {
+        const edit = editMap.get(seg.id);
+        if (!edit) return seg;
+        const nextText =
+          typeof edit.burmeseText === 'string' && edit.burmeseText.trim()
+            ? edit.burmeseText.trim()
+            : seg.burmeseText;
+        const nextVoice =
+          typeof edit.voiceId === 'string' && edit.voiceId.trim()
+            ? assertVerifiedNaraVoice(edit.voiceId).id
+            : seg.voiceId;
+        const nextLabel =
+          typeof edit.characterLabel === 'string' && edit.characterLabel.trim()
+            ? edit.characterLabel.trim()
+            : seg.characterLabel;
+
+        let nextStart = seg.timelineStartSeconds;
+        let nextEnd = seg.timelineEndSeconds;
+        if (
+          typeof edit.timelineStartSeconds === 'number' &&
+          Number.isFinite(edit.timelineStartSeconds) &&
+          edit.timelineStartSeconds >= 0
+        ) {
+          const rounded = Math.round(edit.timelineStartSeconds * 1000) / 1000;
+          if (Math.abs(rounded - seg.timelineStartSeconds) > 0.005) {
+            nextStart = rounded;
+            timelineNeedsReassemble = true;
+          }
+        }
+        if (
+          typeof edit.timelineEndSeconds === 'number' &&
+          Number.isFinite(edit.timelineEndSeconds) &&
+          edit.timelineEndSeconds > nextStart + 0.1
+        ) {
+          const roundedEnd = Math.round(edit.timelineEndSeconds * 1000) / 1000;
+          if (Math.abs(roundedEnd - seg.timelineEndSeconds) > 0.005) {
+            nextEnd = roundedEnd;
+            timelineNeedsReassemble = true;
+          }
+        }
+        if (nextEnd <= nextStart) {
+          nextEnd = Math.round((nextStart + Math.max(0.25, seg.audioDurationSeconds || 1.0)) * 1000) / 1000;
+        }
+
+        return {
+          ...seg,
+          burmeseText: nextText,
+          voiceId: nextVoice,
+          characterLabel: nextLabel,
+          timelineStartSeconds: nextStart,
+          timelineEndSeconds: nextEnd,
+        };
+      });
     }
 
     let nextSubtitles = existing.subtitles;
     let nextSubtitleFilePath = existing.subtitleFilePath;
     let nextSubtitleUrl = existing.subtitleUrl;
+    let nextCombinedVoiceoverPath = existing.combinedVoiceoverPath;
+    let nextCombinedVoiceoverUrl = existing.combinedVoiceoverUrl;
+
+    if (timelineNeedsReassemble) {
+      const syncedPatch = await reassembleAudioAndSubtitlesFromSegments(id, nextSegments);
+      nextSegments = syncedPatch.segments ?? nextSegments;
+      nextCombinedVoiceoverPath = syncedPatch.combinedVoiceoverPath ?? null;
+      nextCombinedVoiceoverUrl = syncedPatch.combinedVoiceoverUrl ?? null;
+      nextSubtitles = syncedPatch.subtitles ?? [];
+      nextSubtitleFilePath = syncedPatch.subtitleFilePath ?? null;
+      nextSubtitleUrl = syncedPatch.subtitleUrl ?? null;
+    }
 
     if (Array.isArray(body.subtitleCues)) {
       const rawCues: SubtitleCueItem[] = body.subtitleCues
@@ -500,7 +693,10 @@ export function createApiRouter(): express.Router {
       title: nextTitle,
       durationSeconds: nextDuration,
       settings: nextSettings,
+      characterVoices: nextCharacterVoices,
       segments: nextSegments,
+      combinedVoiceoverPath: nextCombinedVoiceoverPath,
+      combinedVoiceoverUrl: nextCombinedVoiceoverUrl,
       subtitles: nextSubtitles,
       subtitleFilePath: nextSubtitleFilePath,
       subtitleUrl: nextSubtitleUrl,
@@ -844,8 +1040,97 @@ export function createApiRouter(): express.Router {
       return;
     }
     res.setHeader('Content-Type', 'audio/wav');
+    res.setHeader('Cache-Control', 'no-store');
     res.sendFile(safePath);
   });
+
+  router.post(
+    '/projects/:id/segments/:segmentId/redub',
+    async (req: Request, res: Response) => {
+      const id = String(req.params.id);
+      const segmentId = String(req.params.segmentId);
+      const existing = getProjectById(id);
+      if (!existing) {
+        res.status(404).json({error: 'ပရောဂျက်ကို ရှာမတွေ့ပါ။'});
+        return;
+      }
+      if (isProjectProcessing(id)) {
+        res.status(409).json({
+          error: 'လုပ်ငန်းစဉ်တစ်ခု လုပ်ဆောင်နေဆဲဖြစ်ပါသည်။ ပြီးဆုံးမှ ထပ်မံကြိုးစားပါ။',
+        });
+        return;
+      }
+
+      const segIndex = existing.segments.findIndex((s) => s.id === segmentId);
+      if (segIndex === -1) {
+        res.status(404).json({error: 'သက်ဆိုင်ရာ Dialogue အပိုင်းကို ရှာမတွေ့ပါ။'});
+        return;
+      }
+
+      const body = (req.body ?? {}) as {
+        burmeseText?: unknown;
+        voiceId?: unknown;
+        timelineStartSeconds?: unknown;
+        timelineEndSeconds?: unknown;
+      };
+
+      const targetSeg = existing.segments[segIndex];
+      let nextVoiceId = targetSeg.voiceId;
+      if (typeof body.voiceId === 'string' && body.voiceId.trim()) {
+        try {
+          nextVoiceId = assertVerifiedNaraVoice(body.voiceId).id;
+        } catch (err) {
+          res.status(400).json({error: err instanceof Error ? err.message : 'Voice မမှန်ကန်ပါ။'});
+          return;
+        }
+      }
+
+      const nextText =
+        typeof body.burmeseText === 'string' && body.burmeseText.trim()
+          ? body.burmeseText.trim()
+          : targetSeg.burmeseText;
+
+      const nextStart =
+        typeof body.timelineStartSeconds === 'number' &&
+        Number.isFinite(body.timelineStartSeconds) &&
+        body.timelineStartSeconds >= 0
+          ? Math.round(body.timelineStartSeconds * 1000) / 1000
+          : targetSeg.timelineStartSeconds;
+
+      const nextEnd =
+        typeof body.timelineEndSeconds === 'number' &&
+        Number.isFinite(body.timelineEndSeconds) &&
+        body.timelineEndSeconds > nextStart + 0.1
+          ? Math.round(body.timelineEndSeconds * 1000) / 1000
+          : targetSeg.timelineEndSeconds;
+
+      updateProject(id, {
+        segments: existing.segments.map((s) =>
+          s.id === segmentId
+            ? {
+                ...s,
+                burmeseText: nextText,
+                voiceId: nextVoiceId,
+                timelineStartSeconds: nextStart,
+                timelineEndSeconds: nextEnd,
+              }
+            : s,
+        ),
+      });
+
+      try {
+        const updatedProject = await runSingleSegmentRedub(id, segmentId);
+        res.json({project: updatedProject});
+      } catch (err) {
+        res.status(400).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Dialogue အပိုင်းကို အသံပြန်သွင်း၍မရပါ။',
+        });
+      }
+    },
+  );
 
   router.get('/projects/:id/voiceover', (req: Request, res: Response) => {
     const project = getProjectById(String(req.params.id));
@@ -992,12 +1277,23 @@ export function createApiRouter(): express.Router {
 
   router.post('/tts/test', async (req: Request, res: Response) => {
     const body = (req.body ?? {}) as {voiceId?: unknown};
-    const requestedVoice =
-      typeof body.voiceId === 'string' && isVerifiedNaraVoice(body.voiceId)
-        ? body.voiceId
+    const requestedRaw =
+      typeof body.voiceId === 'string' && body.voiceId.trim()
+        ? body.voiceId.trim()
         : getPreferences().defaultVoiceId;
 
-    const result = await testNaraVoiceSynthesis(requestedVoice);
+    try {
+      assertVerifiedNaraVoice(requestedRaw);
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        engine: 'Nara Mini v1',
+        message: err instanceof Error ? err.message : 'ရွေးချယ်ထားသော Voice မမှန်ကန်ပါ။',
+      });
+      return;
+    }
+
+    const result = await testNaraVoiceSynthesis(requestedRaw);
     res.status(result.statusCode).json({
       ok: result.ok,
       engine: 'Nara Mini v1',

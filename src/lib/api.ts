@@ -1,4 +1,5 @@
 import type {
+  CharacterVoiceAssignment,
   NaraVoiceOption,
   PreparationReport,
   RecapProject,
@@ -126,7 +127,16 @@ export async function updateProjectApi(
     title?: string;
     durationSeconds?: number;
     settings?: Partial<StudioSettings>;
-    segmentEdits?: Array<{id: string; burmeseText: string}>;
+    characterVoices?: CharacterVoiceAssignment[];
+    segmentEdits?: Array<{
+      id: string;
+      burmeseText?: string;
+      voiceId?: string;
+      characterLabel?: string;
+      timelineStartSeconds?: number;
+      timelineEndSeconds?: number;
+    }>;
+    deleteSegmentIds?: string[];
     subtitleCues?: Array<Partial<SubtitleCueItem> & {startSeconds: number; endSeconds: number; text: string}>;
   },
 ): Promise<RecapProject> {
@@ -135,6 +145,30 @@ export async function updateProjectApi(
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(patch),
   });
+  const data = await parseJson<{project: RecapProject}>(res);
+  return data.project;
+}
+
+export async function redubSegmentApi(
+  id: string,
+  segmentId: string,
+  patch?: {
+    burmeseText?: string;
+    voiceId?: string;
+    timelineStartSeconds?: number;
+    timelineEndSeconds?: number;
+  },
+): Promise<RecapProject> {
+  const res = await fetch(
+    resolveApiUrl(
+      `/api/projects/${encodeURIComponent(id)}/segments/${encodeURIComponent(segmentId)}/redub`,
+    ),
+    {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(patch ?? {}),
+    },
+  );
   const data = await parseJson<{project: RecapProject}>(res);
   return data.project;
 }

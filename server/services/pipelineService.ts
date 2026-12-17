@@ -10,6 +10,7 @@ import {
   updateProject,
 } from '../storage/projectStorage.ts';
 import type {
+  CharacterVoiceAssignment,
   PipelineStageId,
   PipelineStageState,
   PipelineStageStatus,
@@ -31,8 +32,10 @@ import {
 import {writeSubtitlesSrtFile} from './subtitleService.ts';
 import {transcribeAudioWithAssemblyAi} from './transcriptionService.ts';
 import {
+  assertVerifiedNaraVoice,
   getNaraModelStatus,
   synthesizeBurmeseSpeechToWav,
+  validateMyanmarDialogueForNara,
 } from './ttsService.ts';
 
 const runningJobs = new Set<string>();
@@ -66,9 +69,57 @@ function freshStagesForRun(): PipelineStageState[] {
   return createInitialPipelineStages();
 }
 
+function buildCharacterVoiceMap(
+  characterVoices?: CharacterVoiceAssignment[],
+): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const cv of characterVoices ?? []) {
+    if (cv.speakerId && cv.voiceId) {
+      map.set(cv.speakerId, cv.voiceId);
+    }
+  }
+  return map;
+}
+
+function resolveSegmentVoiceId(
+  seg: RecapSegment,
+  voiceMap: Map<string, string>,
+  fallbackVoiceId: string,
+): string {
+  const raw =
+    (typeof seg.voiceId === 'string' && seg.voiceId.trim()) ||
+    (seg.speakerId ? voiceMap.get(seg.speakerId) : undefined) ||
+    fallbackVoiceId;
+  return assertVerifiedNaraVoice(raw).id;
+}
+
+function enforceNonOverlappingSegments(segments: RecapSegment[]): RecapSegment[] {
+  let cursor = 0;
+  return segments.map((seg, idx) => {
+    const start = Math.round(Math.max(cursor, Math.max(0, seg.timelineStartSeconds)) * 1000) / 1000;
+    const rawDuration =
+      seg.audioDurationSeconds > 0
+        ? seg.audioDurationSeconds
+        : Math.max(0.2, seg.timelineEndSeconds - seg.timelineStartSeconds);
+    const end =
+      Math.round(
+        Math.max(start + rawDuration, seg.timelineEndSeconds > start ? seg.timelineEndSeconds : start + rawDuration) *
+          1000,
+      ) / 1000;
+    cursor = end + 0.04;
+    return {
+      ...seg,
+      index: idx,
+      timelineStartSeconds: start,
+      timelineEndSeconds: end,
+    };
+  });
+}
+
 async function synthesizeSegmentsAndAssemble(params: {
   projectId: string;
   segments: RecapSegment[];
+  characterVoices?: CharacterVoiceAssignment[];
   voiceId: string;
   speechSpeed: number;
   stages: PipelineStageState[];
@@ -79,7 +130,15 @@ async function synthesizeSegmentsAndAssemble(params: {
   combinedVoiceoverPath: string | null;
   stages: PipelineStageState[];
 }> {
-  const {projectId, segments, voiceId, speechSpeed, allowGroqCondense, onProgressCommit} = params;
+  const {
+    projectId,
+    segments,
+    characterVoices,
+    voiceId,
+    speechSpeed,
+    allowGroqCondense,
+    onProgressCommit,
+  } = params;
   let stages = [...params.stages];
   const artifactDir = getProjectArtifactDir(projectId);
   const segmentsDir = path.join(artifactDir, 'segments');
@@ -90,17 +149,28 @@ async function synthesizeSegmentsAndAssemble(params: {
     throw new Error(`Nara Mini v1 အသုံးပြု၍မရပါ: ${modelStatus.detail}`);
   }
 
+  // Strictly validate default and per-character/segment voices upfront — NO silent fallback
+  const defaultVerified = assertVerifiedNaraVoice(voiceId).id;
+  const voiceMap = buildCharacterVoiceMap(characterVoices);
+  for (const [, assignedVoice] of voiceMap) {
+    assertVerifiedNaraVoice(assignedVoice);
+  }
+  const resolvedSegmentVoices = segments.map((seg) =>
+    resolveSegmentVoiceId(seg, voiceMap, defaultVerified),
+  );
+  const uniqueVoiceLabel = Array.from(new Set(resolvedSegmentVoices)).join(', ');
+
   stages = updateStageList(
     stages,
     'generate_voiceover',
     'in_progress',
-    `Nara Mini v1 (${voiceId}) ဖြင့် မြန်မာအသံ ထုတ်လုပ်နေသည်...`,
+    `Nara Mini v1 (${uniqueVoiceLabel}) ဖြင့် ဇာတ်ကောင် Dialogue မြန်မာအသံ ထုတ်လုပ်နေသည်...`,
     0,
     segments.length,
   );
   onProgressCommit({
     status: 'synthesizing',
-    statusNote: `Nara Mini v1 (${voiceId}) ဖြင့် မြန်မာအသံ ထုတ်လုပ်နေသည်...`,
+    statusNote: `Nara Mini v1 (${uniqueVoiceLabel}) ဖြင့် ဇာတ်ကောင် Dialogue မြန်မာအသံ ထုတ်လုပ်နေသည်...`,
     pipelineStages: stages,
   });
 
@@ -109,7 +179,9 @@ async function synthesizeSegmentsAndAssemble(params: {
 
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i];
-    const segAudioPath = path.join(segmentsDir, `segment_${i + 1}.wav`);
+    const segVoiceId = resolvedSegmentVoices[i];
+    const safeSegSlug = seg.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 8) || String(i + 1);
+    const segAudioPath = path.join(segmentsDir, `segment_${i + 1}_${safeSegSlug}.wav`);
     const originalDurationSeconds =
       Math.round(Math.max(0.1, seg.sourceEndSeconds - seg.sourceStartSeconds) * 1000) / 1000;
 
@@ -119,11 +191,12 @@ async function synthesizeSegmentsAndAssemble(params: {
       Math.round(Math.max(0.15, windowEnd - targetStart) * 1000) / 1000;
     const pauseForWindow = originalDurationSeconds >= 10 ? 0.3 : 0.18;
 
-    let currentText = seg.burmeseText;
+    const validatedDialogue = validateMyanmarDialogueForNara(seg.burmeseText);
+    let currentText = validatedDialogue.normalizedText;
     let rewriteAttempts = 0;
     let compressionRatioApplied: number | null = null;
     let synth = await synthesizeBurmeseSpeechToWav({
-      voiceId,
+      voiceId: segVoiceId,
       text: currentText,
       outputPath: segAudioPath,
       speechSpeed,
@@ -148,10 +221,11 @@ async function synthesizeSegmentsAndAssemble(params: {
             attempt,
           });
           if (condensed && condensed !== currentText) {
+            const revalidated = validateMyanmarDialogueForNara(condensed);
             rewriteAttempts++;
-            currentText = condensed;
+            currentText = revalidated.normalizedText;
             synth = await synthesizeBurmeseSpeechToWav({
-              voiceId,
+              voiceId: segVoiceId,
               text: currentText,
               outputPath: segAudioPath,
               speechSpeed,
@@ -197,7 +271,7 @@ async function synthesizeSegmentsAndAssemble(params: {
     let timingNote: string | null = null;
     if (synth.durationSeconds > maxWindowDuration + 0.1) {
       timingConflict = true;
-      timingNote = `မြန်မာအသံကြာချိန် (${synth.durationSeconds.toFixed(2)}s) သည် မူရင်းအချိန်ကွက် (${maxWindowDuration.toFixed(2)}s) ထက် ပိုနေသောကြောင့် အမြန်နှုန်းကို မတိုးဘဲ သဘာဝအတိုင်း စီစဉ်ထားပါသည်။`;
+      timingNote = `မြန်မာအသံကြာချိန် (${synth.durationSeconds.toFixed(2)}s) သည် မူရင်း Dialogue အချိန်ကွက် (${maxWindowDuration.toFixed(2)}s) ထက် ပိုနေသောကြောင့် အမြန်နှုန်းကို မတိုးဘဲ သဘာဝအတိုင်း စီစဉ်ထားပါသည်။`;
     }
 
     const timelineStartSeconds = Math.round(targetStart * 1000) / 1000;
@@ -207,6 +281,10 @@ async function synthesizeSegmentsAndAssemble(params: {
 
     const updatedSeg: RecapSegment = {
       ...seg,
+      index: i,
+      sceneType: 'dialogue',
+      isNonDialogueScene: false,
+      voiceId: segVoiceId,
       originalDurationSeconds,
       burmeseText: currentText,
       timelineStartSeconds,
@@ -225,7 +303,7 @@ async function synthesizeSegmentsAndAssemble(params: {
       stages,
       'generate_voiceover',
       'in_progress',
-      `အပိုင်း ${i + 1} / ${segments.length} အသံထုတ်လုပ်ပြီး (${synth.durationSeconds.toFixed(2)}s)...`,
+      `${seg.characterLabel || `Dialogue ${i + 1}`} (${segVoiceId}) — ${i + 1}/${segments.length} အသံသွင်းပြီး (${synth.durationSeconds.toFixed(2)}s)...`,
       i + 1,
       segments.length,
     );
@@ -246,8 +324,8 @@ async function synthesizeSegmentsAndAssemble(params: {
     'generate_voiceover',
     'completed',
     conflictCount > 0
-      ? `Nara Mini v1 အသံအပိုင်း ${synthesizedSegments.length} ခု ထုတ်လုပ်ပြီး (${conflictCount} ခု အချိန်သတိပေးချက်)။`
-      : `ချိန်ကိုက်ပြီးသား Nara Mini v1 အသံအပိုင်း ${synthesizedSegments.length} ခု ထုတ်လုပ်ပြီးပါပြီ။`,
+      ? `Nara Mini v1 ဇာတ်ကောင် Dialogue အသံ ${synthesizedSegments.length} ခု ထုတ်လုပ်ပြီး (${conflictCount} ခု အချိန်သတိပေးချက်)။`
+      : `ချိန်ကိုက်ပြီးသား Nara Mini v1 Dialogue အသံ ${synthesizedSegments.length} ခု ထုတ်လုပ်ပြီးပါပြီ။`,
     synthesizedSegments.length,
     synthesizedSegments.length,
   );
@@ -257,6 +335,174 @@ async function synthesizeSegmentsAndAssemble(params: {
     combinedVoiceoverPath: assembledPath,
     stages,
   };
+}
+
+export async function reassembleAudioAndSubtitlesFromSegments(
+  projectId: string,
+  rawSegments: RecapSegment[],
+): Promise<Partial<RecapProject>> {
+  const artifactDir = getProjectArtifactDir(projectId);
+  const combinedVoiceoverPath = path.join(artifactDir, 'voiceover_timeline.wav');
+  const subtitleFilePath = path.join(artifactDir, 'subtitles.srt');
+  const normalizedSegments = enforceNonOverlappingSegments(rawSegments);
+
+  if (normalizedSegments.length === 0) {
+    return {
+      segments: [],
+      combinedVoiceoverPath: null,
+      combinedVoiceoverUrl: null,
+      subtitles: [],
+      subtitleFilePath: null,
+      subtitleUrl: null,
+    };
+  }
+
+  const hasAudioClips = normalizedSegments.some(
+    (s) => Boolean(s.audioFilePath) && fs.existsSync(s.audioFilePath!),
+  );
+  let assembledPath: string | null = null;
+  if (hasAudioClips) {
+    assembledPath = await assembleVoiceoverTimelineWav(
+      normalizedSegments,
+      combinedVoiceoverPath,
+    );
+  }
+
+  const srtResult = writeSubtitlesSrtFile(normalizedSegments, subtitleFilePath);
+  return {
+    segments: normalizedSegments,
+    combinedVoiceoverPath: assembledPath,
+    combinedVoiceoverUrl: assembledPath ? `/api/projects/${projectId}/voiceover` : null,
+    subtitles: srtResult.cues,
+    subtitleFilePath: srtResult.outputSrtPath,
+    subtitleUrl: `/api/projects/${projectId}/subtitles`,
+  };
+}
+
+export async function runSingleSegmentRedub(
+  projectId: string,
+  segmentId: string,
+): Promise<RecapProject> {
+  if (runningJobs.has(projectId)) {
+    throw new Error('လုပ်ငန်းစဉ်တစ်ခု လုပ်ဆောင်နေဆဲဖြစ်ပါသည်။');
+  }
+  const initial = getProjectById(projectId);
+  if (!initial) {
+    throw new Error('ပရောဂျက်ကို ရှာမတွေ့ပါ။');
+  }
+  const segIndex = initial.segments.findIndex((s) => s.id === segmentId);
+  if (segIndex === -1) {
+    throw new Error('သက်ဆိုင်ရာ Dialogue အပိုင်းကို ရှာမတွေ့ပါ။');
+  }
+
+  runningJobs.add(projectId);
+  try {
+    const modelStatus = getNaraModelStatus();
+    if (!modelStatus.available) {
+      throw new Error(`Nara Mini v1 အသုံးပြု၍မရပါ: ${modelStatus.detail}`);
+    }
+
+    const artifactDir = getProjectArtifactDir(projectId);
+    const segmentsDir = path.join(artifactDir, 'segments');
+    const seg = initial.segments[segIndex];
+    const voiceMap = buildCharacterVoiceMap(initial.characterVoices);
+    const segVoiceId = resolveSegmentVoiceId(seg, voiceMap, initial.settings.voiceId);
+    const speechSpeed = initial.settings.speechSpeed || 1.0;
+
+    const validatedDialogue = validateMyanmarDialogueForNara(seg.burmeseText);
+    const cleanText = validatedDialogue.normalizedText;
+
+    const safeSegSlug = seg.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 8) || String(segIndex + 1);
+    const segAudioPath = path.join(segmentsDir, `segment_${segIndex + 1}_${safeSegSlug}.wav`);
+    const prevEnd =
+      segIndex > 0 ? initial.segments[segIndex - 1].timelineEndSeconds + 0.04 : 0;
+    const targetStart = Math.round(
+      Math.max(prevEnd, Math.max(0, seg.timelineStartSeconds)) * 1000,
+    ) / 1000;
+    const windowDuration = Math.max(
+      0.2,
+      (seg.sourceEndSeconds > seg.sourceStartSeconds
+        ? seg.sourceEndSeconds - seg.sourceStartSeconds
+        : seg.timelineEndSeconds - seg.timelineStartSeconds),
+    );
+    const pauseForWindow = windowDuration >= 10 ? 0.3 : 0.18;
+
+    let synth = await synthesizeBurmeseSpeechToWav({
+      voiceId: segVoiceId,
+      text: cleanText,
+      outputPath: segAudioPath,
+      speechSpeed,
+      interSentencePauseSeconds: pauseForWindow,
+    });
+
+    let compressionRatioApplied: number | null = null;
+    if (synth.durationSeconds > windowDuration + 0.08) {
+      const neededTempo = synth.durationSeconds / windowDuration;
+      const effectiveTempo = speechSpeed * neededTempo;
+      if (
+        neededTempo > 1.0 &&
+        neededTempo <= MAX_SAFE_DIALOGUE_ATEMPO &&
+        effectiveTempo <= MAX_SAFE_DIALOGUE_ATEMPO
+      ) {
+        try {
+          const fitted = await applySafeAudioTempoToWav(
+            segAudioPath,
+            segAudioPath,
+            neededTempo,
+          );
+          synth = {
+            outputPath: fitted.outputPath,
+            durationSeconds: fitted.durationSeconds,
+            sampleCount: synth.sampleCount,
+          };
+          compressionRatioApplied = Math.round(effectiveTempo * 1000) / 1000;
+        } catch {
+          // Keep natural WAV if mild tempo fails
+        }
+      }
+    }
+
+    const timingConflict = synth.durationSeconds > windowDuration + 0.1;
+    const timingNote = timingConflict
+      ? `မြန်မာအသံကြာချိန် (${synth.durationSeconds.toFixed(2)}s) သည် မူရင်း Dialogue အချိန်ကွက် (${windowDuration.toFixed(2)}s) ထက် ပိုနေသောကြောင့် သဘာဝအတိုင်း စီစဉ်ထားပါသည်။`
+      : null;
+
+    const updatedTarget: RecapSegment = {
+      ...seg,
+      voiceId: segVoiceId,
+      burmeseText: cleanText,
+      timelineStartSeconds: targetStart,
+      timelineEndSeconds: Math.round((targetStart + synth.durationSeconds) * 1000) / 1000,
+      audioDurationSeconds: synth.durationSeconds,
+      audioFilePath: synth.outputPath,
+      audioUrl: `/api/projects/${projectId}/segments/${encodeURIComponent(seg.id)}/audio`,
+      timingConflict,
+      timingNote,
+      compressionRatioApplied,
+    };
+
+    const nextRawSegments = initial.segments.map((item, idx) =>
+      idx === segIndex ? updatedTarget : item,
+    );
+    const syncedPatch = await reassembleAudioAndSubtitlesFromSegments(
+      projectId,
+      nextRawSegments,
+    );
+
+    const updatedProject = updateProject(projectId, {
+      ...syncedPatch,
+      status: 'ready_for_render',
+      statusNote: `အပိုင်း ${segIndex + 1} (${seg.characterLabel || segVoiceId}) ကို Nara Mini v1 (${segVoiceId}) ဖြင့် အသံပြန်သွင်းပြီး Timeline ချိန်ကိုက်ပြီးပါပြီ။`,
+      errorMessage: null,
+    });
+
+    if (!updatedProject) {
+      throw new Error('ပရောဂျက် အချက်အလက် သိမ်းဆည်း၍မရပါ။');
+    }
+    return updatedProject;
+  } finally {
+    runningJobs.delete(projectId);
+  }
 }
 
 export async function runAudioExtractionOnly(projectId: string): Promise<void> {
@@ -352,6 +598,7 @@ export async function runVoiceoverAndSubtitlesRegen(projectId: string): Promise<
     const voiceResult = await synthesizeSegmentsAndAssemble({
       projectId,
       segments: initial.segments,
+      characterVoices: initial.characterVoices,
       voiceId: selectedVoiceId,
       speechSpeed: userSpeechSpeed,
       stages,
@@ -516,17 +763,17 @@ export async function runRecapPipelinePart2(projectId: string): Promise<void> {
       pipelineStages: stages,
     });
 
-    // Stage 4: AI Movie Understanding with Groq (Characters, Dialogues & Important Action Scenes)
+    // Stage 4: AI Character Dialogue Detection & Separation with Groq (Dialogue Only — No Narration)
     currentStage = 'understand_story';
     stages = updateStageList(
       stages,
       'understand_story',
       'in_progress',
-      'Groq ဖြင့် ဇာတ်ကောင်များ၊ Dialogue များနှင့် အရေးကြီး Action Scene များ စိစစ်နေသည်...',
+      'Groq ဖြင့် ဇာတ်ကောင်များနှင့် တကယ့် Dialogue စကားပြောများကို စိစစ်ခွဲထုတ်နေသည်...',
     );
     commit({
       status: 'understanding',
-      statusNote: 'Groq ဖြင့် ဇာတ်လမ်းဖြစ်စဉ် စိစစ်နေသည်...',
+      statusNote: 'Groq ဖြင့် ဇာတ်ကောင်များနှင့် Dialogue များ စိစစ်နေသည်...',
       pipelineStages: stages,
     });
 
@@ -534,36 +781,39 @@ export async function runRecapPipelinePart2(projectId: string): Promise<void> {
     const storyPlan = await understandMovieStoryWithGroq({
       transcript,
       durationSeconds: latestProject.durationSeconds,
+      defaultVoiceId: latestProject.settings.voiceId,
     });
 
     stages = updateStageList(
       stages,
       'understand_story',
       'completed',
-      `ဇာတ်ကောင် ${storyPlan.storyAnalysis.characters.length} ဦး၊ Dialogue ${storyPlan.storyAnalysis.importantDialogueCount} ခုနှင့် Action Scene ${storyPlan.storyAnalysis.importantActionCount} ခု စိစစ်ပြီးပါပြီ။`,
+      `ဇာတ်ကောင် ${storyPlan.characterVoices.length} ဦးနှင့် Dialogue ${storyPlan.storyAnalysis.importantDialogueCount} ခု စိစစ်ပြီး (စကားပြောမဟုတ်သော ${storyPlan.excludedNonDialogueCount} ခု ဖယ်ရှားပြီး)။`,
     );
     commit({
       storySummary: storyPlan.storySummary,
       storyAnalysis: storyPlan.storyAnalysis,
+      characterVoices: storyPlan.characterVoices,
       pipelineStages: stages,
     });
 
-    // Stage 5: Natural Everyday Burmese Recap Script Generation
+    // Stage 5: Natural Conversational Burmese Character Dialogue Dubbing Translation
     currentStage = 'generate_recap';
     stages = updateStageList(
       stages,
       'generate_recap',
       'in_progress',
-      `အပိုင်း ${storyPlan.plannedSegments.length} ခုအတွက် နေ့စဉ်သုံး မြန်မာ Recap Script ရေးသားနေသည်...`,
+      `Dialogue ${storyPlan.plannedSegments.length} ခုအတွက် နေ့စဉ်သုံး မြန်မာစကားပြောပုံစံ ဘာသာပြန်နေသည်...`,
     );
     commit({
       status: 'scripting',
-      statusNote: 'သဘာဝကျသော မြန်မာ Recap Script ရေးသားနေသည်...',
+      statusNote: 'သဘာဝကျသော ဇာတ်ကောင် Dialogue မြန်မာဘာသာပြန် ဖန်တီးနေသည်...',
       pipelineStages: stages,
     });
 
     const recapSegments = await generateBurmeseRecapSegments({
       storySummary: storyPlan.storySummary,
+      characterVoices: storyPlan.characterVoices,
       plannedSegments: storyPlan.plannedSegments,
     });
 
@@ -571,14 +821,14 @@ export async function runRecapPipelinePart2(projectId: string): Promise<void> {
       stages,
       'generate_recap',
       'completed',
-      `မြန်မာ Recap Script အပိုင်း ${recapSegments.length} ခု ဖန်တီးပြီးပါပြီ။`,
+      `မြန်မာ Dialogue ဘာသာပြန် ${recapSegments.length} ခု ဖန်တီးပြီးပါပြီ။`,
     );
     commit({
       segments: recapSegments,
       pipelineStages: stages,
     });
 
-    // Stage 6: Nara Mini v1 Voiceover + Real Duration Measurement & Synchronization
+    // Stage 6: Nara Mini v1 Per-Character Voice Dubbing + Real Duration Measurement & Synchronization
     currentStage = 'generate_voiceover';
     const selectedVoiceId = latestProject.settings.voiceId;
     const userSpeechSpeed = latestProject.settings.speechSpeed || 1.0;
@@ -586,6 +836,7 @@ export async function runRecapPipelinePart2(projectId: string): Promise<void> {
     const voiceResult = await synthesizeSegmentsAndAssemble({
       projectId,
       segments: recapSegments,
+      characterVoices: storyPlan.characterVoices,
       voiceId: selectedVoiceId,
       speechSpeed: userSpeechSpeed,
       stages,

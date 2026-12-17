@@ -281,6 +281,7 @@ export default function App() {
         <MovieAnalysisPage
           project={activeProject}
           settings={studioSettings}
+          voices={voices}
           settingsStatus={settingsStatus}
           onProjectUpdated={handleProjectSaved}
           onNavigate={handleNavigate}
@@ -290,6 +291,7 @@ export default function App() {
       {activeScreen === 'script' && (
         <RecapScriptEditorPage
           project={activeProject}
+          voices={voices}
           onProjectUpdated={handleProjectSaved}
           onNavigate={handleNavigate}
         />

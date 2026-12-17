@@ -20,6 +20,7 @@ import {
   fetchPreparationChecks,
   resolveApiUrl,
   startProjectRecapApi,
+  updateProjectApi,
 } from '../lib/api';
 import {
   formatDuration,
@@ -30,6 +31,7 @@ import {
   isProjectActiveProcessing,
 } from '../lib/format';
 import type {
+  NaraVoiceOption,
   PreparationReport,
   RecapProject,
   ScreenId,
@@ -40,6 +42,7 @@ import type {
 interface MovieAnalysisPageProps {
   project: RecapProject | null;
   settings: StudioSettings;
+  voices: NaraVoiceOption[];
   settingsStatus: SettingsStatusResponse | null;
   onProjectUpdated: (project: RecapProject) => void;
   onNavigate: (screen: ScreenId) => void;
@@ -48,6 +51,7 @@ interface MovieAnalysisPageProps {
 export function MovieAnalysisPage({
   project,
   settings,
+  voices,
   settingsStatus,
   onProjectUpdated,
   onNavigate,
@@ -149,6 +153,24 @@ export function MovieAnalysisPage({
       );
     } finally {
       setActionLoading(false);
+    }
+  }
+
+  async function handleCharacterVoiceChange(speakerId: string, newVoiceId: string) {
+    if (!project || !project.characterVoices) return;
+    setActionError(null);
+    try {
+      const nextAssignments = project.characterVoices.map((cv) =>
+        cv.speakerId === speakerId ? {...cv, voiceId: newVoiceId} : cv,
+      );
+      const updated = await updateProjectApi(project.id, {
+        characterVoices: nextAssignments,
+      });
+      onProjectUpdated(updated);
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'ဇာတ်ကောင်အသံ ပြောင်းလဲ၍မရပါ။',
+      );
     }
   }
 
@@ -426,8 +448,8 @@ export function MovieAnalysisPage({
               </h2>
               {project.storyAnalysis && (
                 <span className="text-xs font-mono text-sky-800 bg-sky-50 border border-sky-100 px-2.5 py-1 rounded-lg">
-                  Dialogue {project.storyAnalysis.importantDialogueCount} · Action{' '}
-                  {project.storyAnalysis.importantActionCount}
+                  Dialogue {project.storyAnalysis.importantDialogueCount} ခု · ဇာတ်ကောင်{' '}
+                  {project.storyAnalysis.characters.length} ဦး
                 </span>
               )}
             </div>
@@ -452,7 +474,48 @@ export function MovieAnalysisPage({
                   </div>
                 )}
 
-                {project.storyAnalysis?.characters?.length ? (
+                {project.characterVoices?.length ? (
+                  <div className="space-y-2">
+                    <p className="text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5">
+                      <Users className="w-3.5 h-3.5 text-sky-600" aria-hidden="true" />
+                      <span>ဇာတ်ကောင်များနှင့် Nara Mini v1 အသံသတ်မှတ်ချက်</span>
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {project.characterVoices.map((cv) => (
+                        <div
+                          key={cv.speakerId}
+                          className="rounded-xl bg-slate-50 border border-slate-200 p-3 text-xs space-y-2"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <p className="font-semibold text-slate-900">
+                                {cv.characterLabel} (Speaker {cv.speakerId})
+                              </p>
+                              <p className="text-slate-600">
+                                {[cv.role, cv.relationship].filter(Boolean).join(' · ') || 'ဇာတ်ကောင်'}
+                              </p>
+                            </div>
+                          </div>
+                          <select
+                            aria-label={`${cv.characterLabel} အသံရွေးချယ်မှု`}
+                            disabled={isRunning}
+                            value={cv.voiceId}
+                            onChange={(e) =>
+                              void handleCharacterVoiceChange(cv.speakerId, e.target.value)
+                            }
+                            className="w-full min-h-[38px] rounded-lg bg-white border border-slate-300 px-2.5 text-xs font-medium text-slate-800 focus:border-sky-500 focus:outline-none"
+                          >
+                            {voices.map((v) => (
+                              <option key={v.id} value={v.id}>
+                                {v.label} ({v.id})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : project.storyAnalysis?.characters?.length ? (
                   <div className="space-y-2">
                     <p className="text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5">
                       <Users className="w-3.5 h-3.5 text-sky-600" aria-hidden="true" />
