@@ -1,155 +1,175 @@
 name: NT Recap APK Builder
 
 on:
-  workflow_dispatch:
-  push:
-    branches:
-      - main
+workflow_dispatch:
+push:
+branches:
+- main
 
 permissions:
-  contents: read
+contents: read
 
 jobs:
-  build-apk:
-    name: Build NT Recap Android APK
-    runs-on: ubuntu-latest
+build-apk:
+name: Build NT Recap Android APK
+runs-on: ubuntu-latest
 
-    steps:
-      # 1. Download project source
-      - name: Checkout Source Code
-        uses: actions/checkout@v4
+steps:
+  - name: Checkout Source Code
+    uses: actions/checkout@v7
 
-      # 2. Setup Node.js
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
+  - name: Setup Node.js 22
+    uses: actions/setup-node@v7
+    with:
+      node-version: 22
+      package-manager-cache: false
 
-      # 3. Setup Java 21
-      - name: Setup Java 21
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
+  - name: Setup Java 21
+    uses: actions/setup-java@v6
+    with:
+      distribution: temurin
+      java-version: '21'
 
-      # 4. Verify Java and Node
-      - name: Check Build Environment
-        run: |
-          node --version
-          npm --version
-          java -version
+  - name: Check Build Environment
+    run: |
+      node --version
+      npm --version
+      java -version
 
-      # 5. Install project dependencies
-      - name: Install Project Dependencies
-        run: npm install --legacy-peer-deps
+  - name: Install Project Dependencies
+    run: npm install --legacy-peer-deps
 
-      # 6. Install Capacitor
-      - name: Install Capacitor Packages
-        run: |
-          npm install @capacitor/core @capacitor/android @capacitor/cli --legacy-peer-deps
+  - name: Install Capacitor Packages
+    run: |
+      npm install @capacitor/core @capacitor/android @capacitor/cli --legacy-peer-deps
 
-      # 7. Build web assets before creating or syncing the Android project
-      - name: Build Web Application
-        run: npm run build
-        env:
-          VITE_API_BASE_URL: ${{ secrets.NT_RECAP_API_URL }}
+  - name: Build Web Application
+    run: npm run build
+    env:
+      VITE_API_BASE_URL: ${{ secrets.NT_RECAP_API_URL }}
 
-      # 8. Configure Android project (preserve existing Package Name com.naunttoe.ntrecap)
-      - name: Configure Capacitor
-        run: |
-          if [ ! -f capacitor.config.ts ] && \
-             [ ! -f capacitor.config.json ] && \
-             [ ! -f capacitor.config.js ]; then
-            npx cap init "NT Recap" "com.naunttoe.ntrecap" --web-dir dist
-          fi
+  - name: Configure Capacitor
+    run: |
+      if [ ! -f capacitor.config.ts ] && \
+         [ ! -f capacitor.config.json ] && \
+         [ ! -f capacitor.config.js ]; then
+        npx cap init "NT Recap" "com.naunttoe.ntrecap" --web-dir dist
+      fi
 
-          if [ ! -d android ]; then
-            npx cap add android
-          fi
+      if [ ! -d android ]; then
+        npx cap add android
+      fi
 
-      # 9. Copy the completed web build into Android assets
-      - name: Sync Android Project
-        run: npx cap sync android
+  - name: Sync Android Project
+    run: npx cap sync android
 
-      # 10. Ensure minimal Android permissions only
-      - name: Audit Android Manifest Permissions
-        run: |
-          MANIFEST="android/app/src/main/AndroidManifest.xml"
-          if [ -f "$MANIFEST" ]; then
-            echo "=== AndroidManifest Permissions ==="
-            grep "uses-permission" "$MANIFEST" || true
-          fi
+  - name: Verify Web Assets
+    run: |
+      ASSETS="android/app/src/main/assets/public"
 
-      # 11. Setup Gradle
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+      if [ ! -d "$ASSETS" ]; then
+        echo "ERROR: Capacitor Web Assets folder is missing!"
+        exit 1
+      fi
 
-      # 12. Build Debug APK
-      - name: Build Debug Android APK
-        working-directory: android
-        run: |
-          chmod +x gradlew
-          ./gradlew assembleDebug --stacktrace
+      if [ ! -s "$ASSETS/index.html" ]; then
+        echo "ERROR: index.html is missing or empty!"
+        exit 1
+      fi
 
-      # 13. Verify Debug APK
-      - name: Verify Debug APK File
-        run: |
-          APK="android/app/build/outputs/apk/debug/app-debug.apk"
-          if [ ! -f "$APK" ]; then
-            echo "ERROR: Debug APK file was not generated!"
-            exit 1
-          fi
-          ls -lh "$APK"
+      echo "=== Web Assets Size ==="
+      du -sh "$ASSETS"
 
-      # 14. Check whether CI signing secrets are configured
-      - name: Check Release Signing Configuration
-        id: check-signing-secrets
-        env:
-          KEYSTORE_B64: ${{ secrets.NT_RECAP_KEYSTORE_BASE64 }}
-          KEYSTORE_PASS: ${{ secrets.NT_RECAP_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.NT_RECAP_KEY_ALIAS }}
-          KEY_PASS: ${{ secrets.NT_RECAP_KEY_PASSWORD }}
-        run: |
-          if [[ -n "$KEYSTORE_B64" && -n "$KEYSTORE_PASS" && -n "$KEY_ALIAS" && -n "$KEY_PASS" ]]; then
-            echo "configured=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "configured=false" >> "$GITHUB_OUTPUT"
-          fi
+      echo "=== Web Assets Files ==="
+      find "$ASSETS" -type f | head -100
 
-      # 15. Build Signed Release APK (only when CI signing secrets are configured)
-      - name: Build Signed Release Android APK
-        if: steps.check-signing-secrets.outputs.configured == 'true'
-        working-directory: android
-        env:
-          KEYSTORE_B64: ${{ secrets.NT_RECAP_KEYSTORE_BASE64 }}
-          KEYSTORE_PASS: ${{ secrets.NT_RECAP_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.NT_RECAP_KEY_ALIAS }}
-          KEY_PASS: ${{ secrets.NT_RECAP_KEY_PASSWORD }}
-        run: |
-          echo "$KEYSTORE_B64" | base64 --decode > "${RUNNER_TEMP}/nt-recap-release.jks"
-          ./gradlew assembleRelease \
-            -Pandroid.injected.signing.store.file="${RUNNER_TEMP}/nt-recap-release.jks" \
-            -Pandroid.injected.signing.store.password="$KEYSTORE_PASS" \
-            -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
-            -Pandroid.injected.signing.key.password="$KEY_PASS" \
-            --stacktrace
-          rm -f "${RUNNER_TEMP}/nt-recap-release.jks"
+      echo "=== Web Assets Count ==="
+      find "$ASSETS" -type f | wc -l
 
-      # 16. Upload Debug APK
-      - name: Upload NT Recap Debug APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: NT-Recap-Android-APK
-          path: android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-          retention-days: 14
+  - name: Audit Android Manifest Permissions
+    run: |
+      MANIFEST="android/app/src/main/AndroidManifest.xml"
+      if [ -f "$MANIFEST" ]; then
+        grep "uses-permission" "$MANIFEST" || true
+      fi
 
-      # 17. Upload Signed Release APK (when built)
-      - name: Upload NT Recap Release APK
-        if: steps.check-signing-secrets.outputs.configured == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: NT-Recap-Android-Release-APK
-          path: android/app/build/outputs/apk/release/app-release.apk
-          if-no-files-found: error
-          retention-days: 14
+  - name: Setup Gradle
+    uses: gradle/actions/setup-gradle@v6
+
+  - name: Build Debug Android APK
+    working-directory: android
+    run: |
+      chmod +x gradlew
+      ./gradlew clean assembleDebug --stacktrace
+
+  - name: Verify Debug APK
+    run: |
+      APK="android/app/build/outputs/apk/debug/app-debug.apk"
+
+      if [ ! -s "$APK" ]; then
+        echo "ERROR: Debug APK was not generated!"
+        exit 1
+      fi
+
+      echo "=== APK File Size ==="
+      ls -lh "$APK"
+
+      echo "=== APK Contents ==="
+      unzip -l "$APK" | head -100
+
+      echo "=== APK Web Assets Check ==="
+      unzip -l "$APK" | grep -E 'assets/public/(index.html|.*\.(js|css))' || true
+
+  - name: Check Release Signing Configuration
+    id: check-signing-secrets
+    env:
+      KEYSTORE_B64: ${{ secrets.NT_RECAP_KEYSTORE_BASE64 }}
+      KEYSTORE_PASS: ${{ secrets.NT_RECAP_KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.NT_RECAP_KEY_ALIAS }}
+      KEY_PASS: ${{ secrets.NT_RECAP_KEY_PASSWORD }}
+    run: |
+      if [[ -n "$KEYSTORE_B64" && -n "$KEYSTORE_PASS" && -n "$KEY_ALIAS" && -n "$KEY_PASS" ]]; then
+        echo "configured=true" >> "$GITHUB_OUTPUT"
+      else
+        echo "configured=false" >> "$GITHUB_OUTPUT"
+      fi
+
+  - name: Build Signed Release Android APK
+    if: steps.check-signing-secrets.outputs.configured == 'true'
+    working-directory: android
+    env:
+      KEYSTORE_B64: ${{ secrets.NT_RECAP_KEYSTORE_BASE64 }}
+      KEYSTORE_PASS: ${{ secrets.NT_RECAP_KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.NT_RECAP_KEY_ALIAS }}
+      KEY_PASS: ${{ secrets.NT_RECAP_KEY_PASSWORD }}
+    run: |
+      set -e
+      KEYSTORE_FILE="${RUNNER_TEMP}/nt-recap-release.jks"
+
+      echo "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE_FILE"
+
+      ./gradlew assembleRelease \
+        -Pandroid.injected.signing.store.file="$KEYSTORE_FILE" \
+        -Pandroid.injected.signing.store.password="$KEYSTORE_PASS" \
+        -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+        -Pandroid.injected.signing.key.password="$KEY_PASS" \
+        --stacktrace
+
+      rm -f "$KEYSTORE_FILE"
+
+  - name: Upload NT Recap Debug APK
+    uses: actions/upload-artifact@v6
+    with:
+      name: NT-Recap-Android-APK
+      path: android/app/build/outputs/apk/debug/app-debug.apk
+      if-no-files-found: error
+      retention-days: 14
+
+  - name: Upload NT Recap Release APK
+    if: steps.check-signing-secrets.outputs.configured == 'true'
+    uses: actions/upload-artifact@v6
+    with:
+      name: NT-Recap-Android-Release-APK
+      path: android/app/build/outputs/apk/release/app-release.apk
+      if-no-files-found: error
+      retention-days: 14
